@@ -3145,7 +3145,9 @@ const HTML_UI = `<!DOCTYPE html>
         sessionStorage.setItem("pragati_pin", pin);
         sessionStorage.setItem("pragati_auth_token", data.token);
         sessionStorage.setItem("pragati_role", "ADMIN");
-        document.getElementById("authModal").classList.add("hidden");
+        const authEl = document.getElementById("authModal");
+        authEl.classList.add("hidden");
+        authEl.classList.remove("flex");
         loadApp();
       } else {
         const err = document.getElementById("authErr");
@@ -3163,10 +3165,13 @@ const HTML_UI = `<!DOCTYPE html>
       }
 
       if (data.authenticated && !data.approved) {
-        document.getElementById("authModal").classList.add("hidden");
+        const authEl = document.getElementById("authModal");
+        authEl.classList.add("hidden");
+        authEl.classList.remove("flex");
         document.getElementById("pendingEmailLabel").innerText = data.email;
-        document.getElementById("pendingApprovalModal").classList.remove("hidden");
-        document.getElementById("pendingApprovalModal").classList.add("flex");
+        const pendEl = document.getElementById("pendingApprovalModal");
+        pendEl.classList.remove("hidden");
+        pendEl.classList.add("flex");
         return;
       }
 
@@ -3175,8 +3180,12 @@ const HTML_UI = `<!DOCTYPE html>
         CURRENT_ROLE = data.role;
         sessionStorage.setItem("pragati_auth_token", data.token);
         sessionStorage.setItem("pragati_role", data.role);
-        document.getElementById("authModal").classList.add("hidden");
-        document.getElementById("pendingApprovalModal").classList.add("hidden");
+        const authEl = document.getElementById("authModal");
+        authEl.classList.add("hidden");
+        authEl.classList.remove("flex");
+        const pendEl = document.getElementById("pendingApprovalModal");
+        pendEl.classList.add("hidden");
+        pendEl.classList.remove("flex");
         loadApp();
       }
     }
@@ -3212,7 +3221,9 @@ const HTML_UI = `<!DOCTYPE html>
 
     initGoogleAuth();
     if (AUTH_TOKEN || ADMIN_PIN) {
-      document.getElementById("authModal").classList.add("hidden");
+      const authEl = document.getElementById("authModal");
+      authEl.classList.add("hidden");
+      authEl.classList.remove("flex");
       loadApp();
     }
 
@@ -3223,7 +3234,9 @@ const HTML_UI = `<!DOCTYPE html>
       if (STATE.error) {
         if (STATE.error.includes("Unauthorized") || STATE.error.includes("Pending Approval")) {
           sessionStorage.clear();
-          document.getElementById("authModal").classList.remove("hidden");
+          const authEl = document.getElementById("authModal");
+          authEl.classList.remove("hidden");
+          authEl.classList.add("flex");
         }
         return alert(STATE.error);
       }
