@@ -137,7 +137,8 @@ export default {
         // Dashboard Data
         if (path === "/api/dashboard" && request.method === "GET") {
           const cycle = url.searchParams.get("cycle") || getCurrentCycle();
-          const dashData = await getDashboardData(env.DB, cycle);
+          const asOf = url.searchParams.get("as_of") || "";
+          const dashData = await getDashboardData(env.DB, cycle, asOf);
           
           if (auth.role === "MEMBER") {
             const memberPersonal = await getMemberPersonalData(env.DB, auth.member.id);
@@ -238,6 +239,140 @@ export default {
             max_loan_savings_pct: Number(body.max_loan_savings_pct || 200),
             emi_loan_max: Number(body.emi_loan_max || 200000),
             flex_loan_max: Number(body.flex_loan_max || 100000)
+          });
+
+          return jsonResponse({ success: true });
+        }
+
+        // Configure Future Monthly Meeting Day (Admin Only - Strictly Future Cycles)
+        if (path === "/api/settings/meeting-day" && request.method === "POST") {
+          const body = await request.json();
+          const newDay = parseInt(body.meeting_day, 10);
+          const effectiveFrom = (body.effective_from || "").trim();
+          const currentCycle = getCurrentCycle();
+
+          if (isNaN(newDay) || newDay < 1 || newDay > 28) {
+            return jsonResponse({ error: "Meeting day must be between 1 and 28." }, 400);
+          }
+          if (!/^\d{4}-\d{2}$/.test(effectiveFrom) || effectiveFrom <= currentCycle) {
+            return jsonResponse({
+              error: `Meeting date can only be changed for future months (must be after ${currentCycle}).`
+            }, 400);
+          }
+
+          const prevDay = Number(settings.meeting_day) || 15;
+          await env.DB.prepare(`
+            UPDATE settings
+            SET prev_meeting_day = ?, meeting_day = ?, meeting_day_effective_from = ?
+            WHERE id = 1
+          `).bind(prevDay, newDay, effectiveFrom).run();
+
+          await logAudit(env.DB, auth, "MEETING_DAY_UPDATED", "SETTINGS", 1, {
+            previous_meeting_day: prevDay,
+            new_meeting_day: newDay,
+            effective_from: effectiveFrom
+          });
+
+          return jsonResponse({ success: true, meeting_day: newDay, effective_from: effectiveFrom });
+        }
+
+        // Simulation Actions for All Authorized Members (Admin Only)
+        if (path === "/api/admin/simulate" && request.method === "POST") {
+          const body = await request.json();
+          const action = body.action;
+          const cycle = body.cycle || getCurrentCycle();
+          const asOf = body.as_of_date || new Date().toISOString().split("T")[0];
+          const meetingDate = getMeetingDateForCycle(settings, cycle);
+
+          await ensureMonthlyLedger(env.DB, cycle, asOf);
+
+          if (action === "GENERATE_CYCLE") {
+            await recalculatePendingCycle(env.DB, cycle, asOf);
+            return jsonResponse({ success: true, message: `Cycle ${cycle} demands synced as of ${asOf}.` });
+          }
+
+          const rows = await env.DB.prepare(
+            "SELECT * FROM monthly_ledger WHERE cycle_month = ?"
+          ).bind(cycle).all();
+
+          if (action === "PAY_ON_TIME") {
+            let count = 0;
+            for (const r of rows.results) {
+              await env.DB.prepare(`
+                UPDATE monthly_ledger
+                SET attended = 1,
+                    absence_fine_due = 0,
+                    absence_fine_paid = 0,
+                    late_penalty_due = 0,
+                    late_penalty_paid = 0,
+                    saving_paid = saving_due,
+                    loan_principal_paid = loan_principal_due,
+                    loan_interest_paid = loan_interest_due,
+                    interest_late_applied = 0,
+                    status = 'PAID',
+                    paid_date = ?
+                WHERE id = ?
+              `).bind(meetingDate, r.id).run();
+              count++;
+            }
+            await logAudit(env.DB, auth, "SIMULATE_PAY_ON_TIME", "LEDGER", null, { cycle, meetingDate, count });
+            return jsonResponse({ success: true, message: `Simulated On-Time Payment (${meetingDate}) for ${count} authorized members.` });
+          }
+
+          if (action === "MARK_MISSED_AND_FINE") {
+            let count = 0;
+            for (const r of rows.results) {
+              await env.DB.prepare(`
+                UPDATE monthly_ledger
+                SET saving_paid = 0,
+                    loan_principal_paid = 0,
+                    loan_interest_paid = 0,
+                    late_penalty_paid = 0,
+                    absence_fine_paid = 0,
+                    interest_late_applied = 0,
+                    status = 'PENDING',
+                    paid_date = NULL
+                WHERE id = ?
+              `).bind(r.id).run();
+              count++;
+            }
+            await recalculatePendingCycle(env.DB, cycle, asOf);
+            await logAudit(env.DB, auth, "SIMULATE_MISSED_PAYMENT", "LEDGER", null, { cycle, as_of: asOf, count });
+            return jsonResponse({ success: true, message: `Simulated Missed Payment & recalculated fines for ${count} members as of ${asOf}.` });
+          }
+
+          return jsonResponse({ error: "Unknown simulation action." }, 400);
+        }
+
+        // Danger Zone: Clear All Data with Double Verification (Admin Only)
+        if (path === "/api/admin/clear-all-data" && request.method === "POST") {
+          const { confirm_phrase, admin_password, include_members } = await request.json();
+          if (confirm_phrase !== "CLEAR ALL DATA") {
+            return jsonResponse({ error: "Confirmation phrase mismatch. Please type CLEAR ALL DATA exactly." }, 400);
+          }
+          if (!admin_password || admin_password !== settings.admin_pin) {
+            return jsonResponse({ error: "Invalid Admin Password. Clear operation aborted." }, 401);
+          }
+
+          await env.DB.prepare("DELETE FROM monthly_ledger").run();
+          await env.DB.prepare("DELETE FROM loan_payments").run();
+          await env.DB.prepare("DELETE FROM loans").run();
+          await env.DB.prepare("DELETE FROM member_exits").run();
+          await env.DB.prepare("DELETE FROM audit_logs").run();
+          await env.DB.prepare("UPDATE members SET historical_savings = 0").run();
+
+          if (include_members) {
+            const admEmail = (settings.admin_email || "").toLowerCase().trim();
+            if (admEmail) {
+              await env.DB.prepare("DELETE FROM members WHERE LOWER(email) != ?").bind(admEmail).run();
+            } else {
+              await env.DB.prepare("DELETE FROM members").run();
+            }
+          }
+
+          await logAudit(env.DB, auth, "ALL_DATA_CLEARED", "SYSTEM", null, {
+            include_members: Boolean(include_members),
+            cleared_at: new Date().toISOString()
           });
 
           return jsonResponse({ success: true });
@@ -1388,12 +1523,32 @@ function getMonthDiff(fromCycle, toCycle) {
   return Math.max(1, (ty - fy) * 12 + (tm - fm));
 }
 
-async function computePendingMonthsFine(DB, memberId, cycle, savingsPenaltyPct, loanPenaltyPct) {
-  const prevRows = await DB.prepare(`
+function getMeetingDayForCycle(settings, cycle) {
+  const eff = (settings && settings.meeting_day_effective_from) || "2015-01";
+  const rawDay = (cycle >= eff)
+    ? (Number(settings && settings.meeting_day) || 15)
+    : (Number(settings && settings.prev_meeting_day) || 15);
+  const [y, m] = cycle.split("-").map(Number);
+  const maxDays = new Date(y, m, 0).getDate();
+  return Math.min(Math.max(1, rawDay), maxDays);
+}
+
+function getMeetingDateForCycle(settings, cycle) {
+  const d = getMeetingDayForCycle(settings, cycle);
+  return `${cycle}-${String(d).padStart(2, "0")}`;
+}
+
+async function computePendingMonthsFine(DB, memberId, cycle, savingsPenaltyPct, loanPenaltyPct, settings = null, asOfDate = null) {
+  if (!settings) {
+    settings = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
+  }
+  const asOf = asOfDate || new Date().toISOString().split("T")[0];
+
+  const rows = await DB.prepare(`
     SELECT cycle_month, saving_due, saving_paid, loan_principal_due, loan_principal_paid,
-           loan_interest_due, loan_interest_paid, status
+           loan_interest_due, loan_interest_paid, status, paid_date
     FROM monthly_ledger
-    WHERE member_id = ? AND cycle_month < ? AND status != 'PAID'
+    WHERE member_id = ? AND cycle_month <= ? AND status != 'PAID'
     ORDER BY cycle_month ASC
   `).bind(memberId, cycle).all();
 
@@ -1402,39 +1557,51 @@ async function computePendingMonthsFine(DB, memberId, cycle, savingsPenaltyPct, 
   let totalPendingInterest = 0;
   const breakdown = [];
 
-  for (const p of (prevRows.results || [])) {
+  for (const p of (rows.results || [])) {
     const sav = Math.max(0, (p.saving_due || 0) - (p.saving_paid || 0));
     const prin = Math.max(0, (p.loan_principal_due || 0) - (p.loan_principal_paid || 0));
     const intr = Math.max(0, (p.loan_interest_due || 0) - (p.loan_interest_paid || 0));
     const rowTotal = sav + prin + intr;
-    if (rowTotal > 0) {
-      const monthsOverdue = getMonthDiff(p.cycle_month, cycle);
-      totalPendingSavings += sav;
-      totalPendingPrincipal += prin;
-      totalPendingInterest += intr;
-      const savingsFine = Math.round(sav * (savingsPenaltyPct / 100) * monthsOverdue);
-      const loanFine = Math.round((prin + intr) * (loanPenaltyPct / 100));
-      const fine = savingsFine + loanFine;
-      breakdown.push({
-        cycle_month: p.cycle_month,
-        months_overdue: monthsOverdue,
-        saving_pending: sav,
-        principal_pending: prin,
-        interest_pending: intr,
-        savings_fine: savingsFine,
-        loan_fine: loanFine,
-        savings_pct: savingsPenaltyPct,
-        loan_pct: loanPenaltyPct,
-        total_pending: rowTotal,
-        fine
-      });
-    }
+    if (rowTotal <= 0) continue;
+
+    const meetingDate = getMeetingDateForCycle(settings, p.cycle_month);
+    // Only apply fine if the evaluation date is strictly past that month's meeting date (e.g. > 15th)
+    if (asOf <= meetingDate) continue;
+    // If paid on or before meeting date, no fine
+    if (p.paid_date && p.paid_date <= meetingDate) continue;
+
+    const isCurrentCycle = p.cycle_month === cycle;
+    const monthsOverdue = isCurrentCycle ? 1 : getMonthDiff(p.cycle_month, cycle);
+    totalPendingSavings += sav;
+    totalPendingPrincipal += prin;
+    totalPendingInterest += intr;
+    const savingsFine = Math.round(sav * (savingsPenaltyPct / 100) * monthsOverdue);
+    const loanFine = Math.round((prin + intr) * (loanPenaltyPct / 100));
+    const fine = savingsFine + loanFine;
+
+    breakdown.push({
+      cycle_month: p.cycle_month,
+      meeting_date: meetingDate,
+      is_current_cycle: isCurrentCycle,
+      months_overdue: monthsOverdue,
+      saving_pending: sav,
+      principal_pending: prin,
+      interest_pending: intr,
+      savings_fine: savingsFine,
+      loan_fine: loanFine,
+      savings_pct: savingsPenaltyPct,
+      loan_pct: loanPenaltyPct,
+      total_pending: rowTotal,
+      fine
+    });
   }
 
   const totalPendingBase = totalPendingSavings + totalPendingPrincipal + totalPendingInterest;
   const totalFine = breakdown.reduce((sum, b) => sum + b.fine, 0);
 
   return {
+    asOfDate: asOf,
+    meetingDateForCycle: getMeetingDateForCycle(settings, cycle),
     totalPendingSavings,
     totalPendingPrincipal,
     totalPendingInterest,
@@ -1445,7 +1612,7 @@ async function computePendingMonthsFine(DB, memberId, cycle, savingsPenaltyPct, 
   };
 }
 
-async function ensureMonthlyLedger(DB, cycle) {
+async function ensureMonthlyLedger(DB, cycle, asOfDate = null) {
   const cfg = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
   const members = await DB.prepare("SELECT * FROM members WHERE active = 1 AND is_approved = 1").all();
   const cycleDate = `${cycle}-01`;
@@ -1459,43 +1626,44 @@ async function ensureMonthlyLedger(DB, cycle) {
       "SELECT id, status, interest_late_applied, late_penalty_paid FROM monthly_ledger WHERE cycle_month = ? AND member_id = ?"
     ).bind(cycle, m.id).first();
 
-    const pendingFine = await computePendingMonthsFine(DB, m.id, cycle, activeSavingsPenPct, activePenaltyPct);
-
-    if (existing) {
-      // Keep pending-months fine up to date on unpaid rows if no manual/late penalty was already applied/paid
-      if (existing.status !== "PAID" && !existing.interest_late_applied && (existing.late_penalty_paid || 0) === 0) {
-        await DB.prepare(`
-          UPDATE monthly_ledger
-          SET late_penalty_due = ?, applied_penalty_pct = ?
-          WHERE id = ?
-        `).bind(pendingFine.totalFine, activePenaltyPct, existing.id).run();
-      }
-      continue;
+    if (!existing) {
+      const demand = await computeMemberCycleDemand(DB, m.id, cycleDate);
+      await DB.prepare(`
+        INSERT INTO monthly_ledger (
+          cycle_month, member_id, saving_due, loan_principal_due, loan_interest_due,
+          late_penalty_due, applied_interest_rate_info, applied_penalty_pct, applied_absence_fine_rate
+        )
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+      `).bind(
+        cycle,
+        m.id,
+        cfg.monthly_saving_amount || 1000,
+        demand.principalDue,
+        demand.interestDue,
+        demand.rateInfo,
+        activePenaltyPct,
+        activeAbsenceFine
+      ).run();
     }
 
-    const demand = await computeMemberCycleDemand(DB, m.id, cycleDate);
+    const row = existing || await DB.prepare(
+      "SELECT id, status, interest_late_applied, late_penalty_paid FROM monthly_ledger WHERE cycle_month = ? AND member_id = ?"
+    ).bind(cycle, m.id).first();
 
-    await DB.prepare(`
-      INSERT INTO monthly_ledger (
-        cycle_month, member_id, saving_due, loan_principal_due, loan_interest_due,
-        late_penalty_due, applied_interest_rate_info, applied_penalty_pct, applied_absence_fine_rate
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(
-      cycle,
-      m.id,
-      cfg.monthly_saving_amount || 1000,
-      demand.principalDue,
-      demand.interestDue,
-      pendingFine.totalFine,
-      demand.rateInfo,
-      activePenaltyPct,
-      activeAbsenceFine
-    ).run();
+    const pendingFine = await computePendingMonthsFine(DB, m.id, cycle, activeSavingsPenPct, activePenaltyPct, cfg, asOfDate);
+
+    if (row && row.status !== "PAID" && !row.interest_late_applied && (row.late_penalty_paid || 0) === 0) {
+      await DB.prepare(`
+        UPDATE monthly_ledger
+        SET late_penalty_due = ?, applied_penalty_pct = ?
+        WHERE id = ?
+      `).bind(pendingFine.totalFine, activePenaltyPct, row.id).run();
+    }
   }
 }
 
-async function recalculatePendingCycle(DB, cycle) {
+async function recalculatePendingCycle(DB, cycle, asOfDate = null) {
+  const cfg = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
   const cycleDate = `${cycle}-01`;
   const activeSavingsPenPct = await getEffectiveRate(DB, "LATE_SAVINGS_PENALTY", cycleDate, 10.0);
   const activePenaltyPct = await getEffectiveRate(DB, "LATE_INT_PENALTY", cycleDate, 5.0);
@@ -1508,7 +1676,7 @@ async function recalculatePendingCycle(DB, cycle) {
   for (const r of rows.results) {
     const demand = await computeMemberCycleDemand(DB, r.member_id, cycleDate);
     const absenceFineDue = r.attended === 0 ? activeAbsenceFine : 0;
-    const pendingFine = await computePendingMonthsFine(DB, r.member_id, cycle, activeSavingsPenPct, activePenaltyPct);
+    const pendingFine = await computePendingMonthsFine(DB, r.member_id, cycle, activeSavingsPenPct, activePenaltyPct, cfg, asOfDate);
     const latePenaltyDue = (!r.interest_late_applied && (r.late_penalty_paid || 0) === 0)
       ? pendingFine.totalFine
       : r.late_penalty_due;
@@ -1536,8 +1704,9 @@ async function recalculatePendingCycle(DB, cycle) {
   }
 }
 
-async function getDashboardData(DB, cycle) {
-  await ensureMonthlyLedger(DB, cycle);
+async function getDashboardData(DB, cycle, asOfDate = null) {
+  const asOf = asOfDate || new Date().toISOString().split("T")[0];
+  await ensureMonthlyLedger(DB, cycle, asOf);
   const cycleDate = `${cycle}-01`;
 
   const settings = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
@@ -1674,7 +1843,9 @@ async function getDashboardData(DB, cycle) {
       row.member_id,
       cycle,
       activeRulesForCycle.LATE_SAVINGS_PENALTY,
-      activeRulesForCycle.LATE_INT_PENALTY
+      activeRulesForCycle.LATE_INT_PENALTY,
+      settings,
+      asOf
     );
     ledgerWithPendingInfo.push({
       ...row,
@@ -1685,6 +1856,8 @@ async function getDashboardData(DB, cycle) {
   return {
     cycle,
     cycleDate,
+    asOfDate: asOf,
+    meetingDateForCycle: getMeetingDateForCycle(settings, cycle),
     settings,
     rateSchedules: rateSchedules.results,
     activeRulesForCycle,
@@ -2169,7 +2342,33 @@ const HTML_UI = `<!DOCTYPE html>
               Select multiple members using the checkboxes on the left to <b>bulk collect monthly savings & dues in one click</b>.
             </p>
           </div>
-          <span class="text-xs text-slate-500 font-medium">Cycle: <b id="ledgerCycleLabel" class="text-slate-800"></b> &bull; Monthly Savings: ₹<b id="labelSavingAmt" class="text-slate-800">1,000</b></span>
+          <div class="text-xs text-slate-500 font-medium flex flex-wrap items-center gap-2">
+            <span>Cycle: <b id="ledgerCycleLabel" class="text-slate-800"></b></span>
+            <span>&bull;</span>
+            <span>Meeting Due Date: <b id="ledgerMeetingDateLabel" class="text-emerald-800">15th</b></span>
+            <span>&bull;</span>
+            <span>Monthly Savings: ₹<b id="labelSavingAmt" class="text-slate-800">1,000</b></span>
+          </div>
+        </div>
+
+        <!-- SIMULATION & AS-OF DATE BAR (Test Meeting Date Cutoff Across All Authorized Members) -->
+        <div class="px-4 py-2.5 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-bold text-indigo-950">🧪 Simulation / As-Of Date:</span>
+            <input type="date" id="simAsOfDate" onchange="loadApp()" class="border border-indigo-300 rounded-lg px-2 py-1 text-xs bg-white font-medium" />
+            <span id="simAsOfStatusBadge" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700">Evaluating</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button onclick="runSimulation('GENERATE_CYCLE')" class="bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold px-2.5 py-1 rounded-lg transition">
+              Sync Cycle
+            </button>
+            <button onclick="runSimulation('PAY_ON_TIME')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
+              Sim: All Paid On Time
+            </button>
+            <button onclick="runSimulation('MARK_MISSED_AND_FINE')" class="bg-amber-600 hover:bg-amber-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
+              Sim: Missed &amp; Apply Fine
+            </button>
+          </div>
         </div>
 
         <!-- ATTENDANCE & FINE MONITORING SUMMARY -->
@@ -2600,6 +2799,52 @@ const HTML_UI = `<!DOCTYPE html>
           Save Group Settings
         </button>
       </div>
+
+      <!-- MONTHLY MEETING DATE SCHEDULE (FUTURE-ONLY) -->
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 class="font-bold text-base text-slate-900">Monthly Meeting &amp; Payment Due Date (Future-Only)</h2>
+            <p class="text-xs text-slate-500">
+              Members who do not pay on or before the meeting date incur late fines. Changing this date applies <b>only to future months</b>.
+            </p>
+          </div>
+          <span id="cfgMeetingDayCurrentBadge" class="text-xs bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold px-3 py-1 rounded-full">
+            Current: 15th of month
+          </span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm items-end">
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">New Meeting Day of Month (1–28)</label>
+            <input id="cfgMeetingDay" type="number" min="1" max="28" value="15" class="w-full border rounded-lg px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Effective From Future Month *</label>
+            <input id="cfgMeetingEffectiveFrom" type="month" class="w-full border rounded-lg px-3 py-2" />
+          </div>
+          <div>
+            <button onclick="saveMeetingDay()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm px-4 py-2 rounded-xl shadow transition">
+              Schedule Future Meeting Date
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- DANGER ZONE: CLEAR ALL DATA (DOUBLE CONFIRMATION) -->
+      <div class="bg-red-50/60 p-5 rounded-2xl shadow-sm border border-red-200">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="font-bold text-base text-red-900">Danger Zone: Clear All Simulation &amp; Ledger Data</h2>
+            <p class="text-xs text-red-700 mt-0.5">
+              Permanently wipe all monthly collections, fines, loans, loan payments, exits, and audit logs to start fresh or re-simulate. Requires double confirmation.
+            </p>
+          </div>
+          <button onclick="openClearAllModal()" class="bg-red-600 hover:bg-red-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow transition shrink-0">
+            🗑️ Clear All Data...
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 7: AUDIT TRAIL & ACTIVITY LOG -->
@@ -3010,6 +3255,53 @@ const HTML_UI = `<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- MODAL: Double-Confirmed Clear All Data -->
+  <div id="clearAllModal" class="fixed inset-0 bg-slate-900/80 hidden items-center justify-center z-50 p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-red-200">
+      <div class="flex justify-between items-start mb-3">
+        <div>
+          <h3 class="font-bold text-lg text-red-800">⚠️ Confirm Clear All Data (Step 2 of 2)</h3>
+          <p class="text-xs text-slate-500">This action cannot be undone.</p>
+        </div>
+        <button onclick="closeClearAllModal()" class="text-slate-400 hover:text-slate-600 text-lg">&times;</button>
+      </div>
+
+      <div class="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-red-900 mb-4 space-y-1">
+        <p class="font-bold">The following data will be permanently deleted:</p>
+        <ul class="list-disc pl-4 space-y-0.5">
+          <li>All monthly collection &amp; attendance records</li>
+          <li>All issued loans, prepayments &amp; foreclosures</li>
+          <li>All member exit records &amp; audit logs</li>
+          <li>Historical savings reset to ₹0</li>
+        </ul>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <label class="flex items-center gap-2 bg-slate-50 p-2.5 rounded-lg border cursor-pointer">
+          <input type="checkbox" id="clearIncludeMembers" class="w-4 h-4 accent-red-600 rounded" />
+          <span>Also delete non-admin members (uncheck to keep authorized members for simulation)</span>
+        </label>
+
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">Type <code class="bg-red-100 text-red-800 px-1.5 py-0.5 rounded font-mono">CLEAR ALL DATA</code> to confirm *</label>
+          <input id="clearConfirmPhrase" placeholder="CLEAR ALL DATA" class="w-full border border-red-300 rounded-lg px-3 py-2 font-mono text-xs focus:ring-2 focus:ring-red-500 outline-none" />
+        </div>
+
+        <div>
+          <label class="block font-semibold text-slate-700 mb-1">Enter Admin Password *</label>
+          <input id="clearAdminPassword" type="password" placeholder="Admin Password" class="w-full border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-red-500 outline-none" />
+        </div>
+      </div>
+
+      <div class="mt-5 flex justify-end gap-2 pt-3 border-t">
+        <button onclick="closeClearAllModal()" class="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+        <button onclick="submitClearAllData()" class="bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2 rounded-lg text-sm shadow transition">
+          Permanently Clear All Data
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- JAVASCRIPT LOGIC -->
   <script>
     window.APP_CONFIG = {
@@ -3126,6 +3418,8 @@ const HTML_UI = `<!DOCTYPE html>
     document.getElementById("forecloseDate").value = todayStr;
     document.getElementById("exitDate").value = todayStr;
     document.getElementById("bulkCollectionDate").value = todayStr;
+    const simAsOfEl = document.getElementById("simAsOfDate");
+    if (simAsOfEl) simAsOfEl.value = todayStr;
 
     async function api(path, method = "GET", body = null) {
       const headers = { "Content-Type": "application/json" };
@@ -3291,7 +3585,9 @@ const HTML_UI = `<!DOCTYPE html>
 
     async function loadApp() {
       const cycle = document.getElementById("cyclePicker").value;
-      STATE = await api(\`/api/dashboard?cycle=\${cycle}\`);
+      const asOfEl = document.getElementById("simAsOfDate");
+      const asOfParam = (asOfEl && asOfEl.value) ? \`&as_of=\${asOfEl.value}\` : "";
+      STATE = await api(\`/api/dashboard?cycle=\${cycle}\${asOfParam}\`);
 
       if (STATE.error) {
         if (STATE.error.includes("Unauthorized") || STATE.error.includes("Pending Approval")) {
@@ -3383,6 +3679,19 @@ const HTML_UI = `<!DOCTYPE html>
       if (lblMaxSavingsPct) lblMaxSavingsPct.innerText = data.settings?.max_loan_savings_pct || 200;
       const lblCycle = document.getElementById("ledgerCycleLabel");
       if (lblCycle) lblCycle.innerText = data.cycle || "";
+      const lblMeet = document.getElementById("ledgerMeetingDateLabel");
+      if (lblMeet) lblMeet.innerText = data.meetingDateForCycle || \`\${data.cycle}-15\`;
+
+      const simStatusBadge = document.getElementById("simAsOfStatusBadge");
+      if (simStatusBadge && data.asOfDate && data.meetingDateForCycle) {
+        const isPast = data.asOfDate > data.meetingDateForCycle;
+        simStatusBadge.innerText = isPast
+          ? \`Past Due (\${data.asOfDate} > \${data.meetingDateForCycle}) — Late Fines Active\`
+          : \`On/Before Due Date (\${data.asOfDate} ≤ \${data.meetingDateForCycle}) — No Current-Mo. Fine\`;
+        simStatusBadge.className = isPast
+          ? "px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900"
+          : "px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800";
+      }
 
       const sum = data.summary;
       document.getElementById("kpiTotalCollected").innerText = "₹" + sum.totalCollectedToday.toLocaleString("en-IN");
@@ -3417,6 +3726,20 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("cfgFlexMax").value = s.flex_loan_max;
       document.getElementById("cfgAdj").value = s.opening_corpus_adjustment;
       document.getElementById("cfgPin").value = s.admin_pin;
+
+      const curDay = s.meeting_day || 15;
+      const curEff = s.meeting_day_effective_from || "2015-01";
+      const meetBadge = document.getElementById("cfgMeetingDayCurrentBadge");
+      if (meetBadge) meetBadge.innerText = \`Active: \${curDay}th (from \${curEff})\`;
+      const meetDayInput = document.getElementById("cfgMeetingDay");
+      if (meetDayInput) meetDayInput.value = curDay;
+      const meetEffInput = document.getElementById("cfgMeetingEffectiveFrom");
+      if (meetEffInput) {
+        const nextMo = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+        const nextMoStr = \`\${nextMo.getFullYear()}-\${String(nextMo.getMonth() + 1).padStart(2, "0")}\`;
+        meetEffInput.min = nextMoStr;
+        if (!meetEffInput.value || meetEffInput.value < nextMoStr) meetEffInput.value = nextMoStr;
+      }
 
       window.APP_CONFIG.google_client_id = s.google_client_id || "";
       initGoogleAuth();
@@ -4438,6 +4761,74 @@ const HTML_UI = `<!DOCTYPE html>
       window.APP_CONFIG.google_client_id = document.getElementById("cfgGoogleClientId").value.trim();
       initGoogleAuth();
       alert("Group Settings Successfully Updated!");
+      loadApp();
+    }
+
+    async function runSimulation(action) {
+      const cycle = document.getElementById("cyclePicker").value;
+      const asOf = document.getElementById("simAsOfDate")?.value || todayStr;
+      const label = action === "PAY_ON_TIME"
+        ? \`Simulate On-Time Payment for ALL authorized members in \${cycle}?\`
+        : (action === "MARK_MISSED_AND_FINE"
+          ? \`Simulate Missed Payment & apply fines for ALL authorized members in \${cycle} as of \${asOf}?\`
+          : \`Sync cycle \${cycle} demands & fines as of \${asOf}?\`);
+      if (!confirm(label)) return;
+
+      const res = await api("/api/admin/simulate", "POST", { action, cycle, as_of_date: asOf });
+      if (res.error) return alert(res.error);
+      alert(res.message);
+      loadApp();
+    }
+
+    async function saveMeetingDay() {
+      const day = Number(document.getElementById("cfgMeetingDay").value);
+      const eff = document.getElementById("cfgMeetingEffectiveFrom").value;
+      if (!day || day < 1 || day > 28) return alert("Meeting day must be between 1 and 28.");
+      if (!eff) return alert("Please select a future Effective From month.");
+
+      const res = await api("/api/settings/meeting-day", "POST", { meeting_day: day, effective_from: eff });
+      if (res.error) return alert(res.error);
+      alert(\`Future meeting date scheduled: \${day}th of each month starting \${eff}.\`);
+      loadApp();
+    }
+
+    function openClearAllModal() {
+      if (!confirm("⚠️ WARNING (Confirmation 1 of 2):\n\nAre you sure you want to clear all club ledger, loans, payments, and audit data?")) {
+        return;
+      }
+      document.getElementById("clearConfirmPhrase").value = "";
+      document.getElementById("clearAdminPassword").value = "";
+      document.getElementById("clearIncludeMembers").checked = false;
+      const m = document.getElementById("clearAllModal");
+      m.classList.remove("hidden");
+      m.classList.add("flex");
+    }
+
+    function closeClearAllModal() {
+      const m = document.getElementById("clearAllModal");
+      m.classList.add("hidden");
+      m.classList.remove("flex");
+    }
+
+    async function submitClearAllData() {
+      const phrase = document.getElementById("clearConfirmPhrase").value.trim();
+      const pwd = document.getElementById("clearAdminPassword").value;
+      const includeMembers = document.getElementById("clearIncludeMembers").checked;
+
+      if (phrase !== "CLEAR ALL DATA") {
+        return alert("Please type CLEAR ALL DATA exactly in uppercase to confirm.");
+      }
+      if (!pwd) return alert("Please enter your Admin Password.");
+
+      const res = await api("/api/admin/clear-all-data", "POST", {
+        confirm_phrase: phrase,
+        admin_password: pwd,
+        include_members: includeMembers
+      });
+      if (res.error) return alert(res.error);
+
+      closeClearAllModal();
+      alert("All club simulation & ledger data has been cleared cleanly.");
       loadApp();
     }
 

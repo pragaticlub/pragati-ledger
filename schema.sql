@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS settings (
     admin_email TEXT DEFAULT 'pragatiparaclub@gmail.com',
     google_client_id TEXT DEFAULT '',
     exit_profit_share_mode TEXT DEFAULT 'EQUAL',
+    meeting_day INTEGER DEFAULT 15,
+    prev_meeting_day INTEGER DEFAULT 15,
+    meeting_day_effective_from TEXT DEFAULT '2015-01',
     app_mode TEXT DEFAULT 'DRAFT' -- 'DRAFT' (testing/simulation, no audit trail) or 'PROD' (live official ledger with full audit trail)
 );
 
