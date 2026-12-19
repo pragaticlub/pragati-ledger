@@ -1,0 +1,17 @@
+name = "sangha-ledger"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sangha_db"
+database_id = "2212128f-f330-4a12-9f1b-6d6ad8905d6a"
+
+# Automated Monthly Email Reminder on the 1st of every month at 08:30 AM IST (03:00 UTC)
+[triggers]
+crons = ["0 3 1 * *"]
+
+[vars]
+SENDER_EMAIL = "onboarding@resend.dev"
+GOOGLE_CLIENT_ID = "95599645289-5uurb89u0ue9mj5c7o5lbh669oqt7i3m.apps.googleusercontent.com"
+# Set your Resend API key via: npx wrangler secret put RESEND_API_KEY
