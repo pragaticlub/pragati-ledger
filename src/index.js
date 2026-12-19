@@ -3,7 +3,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (path === "/" && request.method === "GET") {
+    if ((path === "/" || path === "/admin") && request.method === "GET") {
       let clientId = env.GOOGLE_CLIENT_ID || "";
       let groupName = "Pragati Ledger";
       try {
@@ -1802,8 +1802,11 @@ const HTML_UI = `<!DOCTYPE html>
         <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
       </div>
 
-      <h2 class="text-xl font-black text-slate-900 mb-1">Pragati Ledger</h2>
-      <p class="text-xs text-slate-500 mb-5">Sign in with your approved Google account or Admin PIN</p>
+      <div class="flex justify-center mb-2">
+        <span id="authModeBadge" class="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800">Member Portal</span>
+      </div>
+      <h2 id="authTitle" class="text-xl font-black text-slate-900 mb-1">Pragati Ledger</h2>
+      <p id="authSubtitle" class="text-xs text-slate-500 mb-5">Sign in with your approved Google account</p>
 
       <!-- Google Sign-In Official Button Container -->
       <div id="googleAuthSection" class="mb-4">
@@ -1825,26 +1828,41 @@ const HTML_UI = `<!DOCTYPE html>
             <button type="button" onclick="openGoogleConfigModal()" class="text-xs bg-amber-700 hover:bg-amber-800 text-white font-bold px-3 py-1.5 rounded-lg shadow-sm transition">
               ⚙️ Configure Client ID
             </button>
-            <span class="text-[11px] text-amber-700">Required for member sign-in</span>
+            <span class="text-[11px] text-amber-700">Required for sign-in</span>
           </div>
         </div>
       </div>
 
-      <div class="relative my-4">
-        <div class="absolute inset-0 flex items-center"><div class="w-full border-t border-slate-200"></div></div>
-        <div class="relative flex justify-center text-xs uppercase"><span class="bg-white px-2 text-slate-400 font-semibold">Or Admin PIN Login</span></div>
-      </div>
+      <!-- Admin Password Login Section (Only visible on /admin or ?login=admin) -->
+      <div id="adminLoginSection" class="hidden">
+        <div class="relative my-4">
+          <div class="absolute inset-0 flex items-center"><div class="w-full border-t border-slate-200"></div></div>
+          <div class="relative flex justify-center text-xs uppercase"><span class="bg-white px-2 text-slate-400 font-semibold">Or Admin Password Login</span></div>
+        </div>
 
-      <!-- Admin PIN Input -->
-      <div class="space-y-2 text-left">
-        <label class="block text-xs font-semibold text-slate-600">Admin Password / PIN</label>
-        <div class="flex gap-2">
-          <input id="pinInput" type="password" placeholder="••••" class="w-full text-center text-lg tracking-widest border border-slate-300 rounded-xl py-2 focus:outline-none focus:ring-2 focus:ring-emerald-600" onkeydown="if(event.key==='Enter')loginWithPin()" />
-          <button onclick="loginWithPin()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2 rounded-xl shadow transition">Unlock</button>
+        <div class="space-y-2 text-left">
+          <label class="block text-xs font-semibold text-slate-600">Admin Password</label>
+          <div class="flex gap-2">
+            <input id="pinInput" type="password" placeholder="Enter Admin Password" class="w-full text-sm border border-slate-300 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-600" onkeydown="if(event.key==='Enter')loginWithPin()" />
+            <button onclick="loginWithPin()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2 rounded-xl shadow transition shrink-0">Unlock</button>
+          </div>
         </div>
       </div>
 
       <p id="authErr" class="text-red-600 text-xs mt-3 hidden font-medium"></p>
+
+      <!-- Separate Member / Admin Login Links -->
+      <div id="memberLoginFooter" class="mt-5 pt-4 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-center gap-1.5">
+        <span>Club Administrator?</span>
+        <a href="/admin" onclick="event.preventDefault(); setLoginMode('admin')" class="text-emerald-700 hover:text-emerald-800 font-bold hover:underline">
+          Admin Login &rarr;
+        </a>
+      </div>
+      <div id="adminLoginFooter" class="hidden mt-5 pt-4 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-center">
+        <a href="/" onclick="event.preventDefault(); setLoginMode('member')" class="text-indigo-700 hover:text-indigo-800 font-bold hover:underline">
+          &larr; Back to Member Login
+        </a>
+      </div>
     </div>
   </div>
 
@@ -1869,8 +1887,8 @@ const HTML_UI = `<!DOCTYPE html>
           <input id="quickGoogleClientId" placeholder="e.g. 123456789-abcdef.apps.googleusercontent.com" class="w-full border rounded-xl p-2.5 font-mono text-xs focus:ring-2 focus:ring-emerald-600 outline-none" />
         </div>
         <div>
-          <label class="block font-semibold text-slate-700 mb-1">Admin Password / PIN (Default: 1234)</label>
-          <input id="quickGoogleAdminPin" type="password" placeholder="••••" class="w-full border rounded-xl p-2.5 text-xs focus:ring-2 focus:ring-emerald-600 outline-none" />
+          <label class="block font-semibold text-slate-700 mb-1">Admin Password</label>
+          <input id="quickGoogleAdminPin" type="password" placeholder="Enter Admin Password" class="w-full border rounded-xl p-2.5 text-xs focus:ring-2 focus:ring-emerald-600 outline-none" />
         </div>
         <p id="quickGoogleErr" class="text-red-600 text-xs hidden font-medium"></p>
       </div>
@@ -3218,6 +3236,50 @@ const HTML_UI = `<!DOCTYPE html>
       CURRENT_ROLE = "";
       window.location.reload();
     }
+
+    function setLoginMode(mode, skipHistory = false) {
+      const isAdmin = mode === "admin";
+      const badge = document.getElementById("authModeBadge");
+      const title = document.getElementById("authTitle");
+      const sub = document.getElementById("authSubtitle");
+      const adminSec = document.getElementById("adminLoginSection");
+      const memFoot = document.getElementById("memberLoginFooter");
+      const admFoot = document.getElementById("adminLoginFooter");
+      const errEl = document.getElementById("authErr");
+      if (errEl) errEl.classList.add("hidden");
+
+      if (isAdmin) {
+        if (badge) {
+          badge.innerText = "Administrator Access";
+          badge.className = "text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800";
+        }
+        if (title) title.innerText = "Pragati Ledger — Admin Login";
+        if (sub) sub.innerText = "Sign in with Admin Google account or Admin Password";
+        if (adminSec) adminSec.classList.remove("hidden");
+        if (memFoot) memFoot.classList.add("hidden");
+        if (admFoot) admFoot.classList.remove("hidden");
+        if (!skipHistory && window.location.pathname !== "/admin") {
+          window.history.replaceState({}, "", "/admin");
+        }
+      } else {
+        if (badge) {
+          badge.innerText = "Member Portal";
+          badge.className = "text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800";
+        }
+        if (title) title.innerText = "Pragati Ledger — Member Login";
+        if (sub) sub.innerText = "Sign in with your approved Google account";
+        if (adminSec) adminSec.classList.add("hidden");
+        if (memFoot) memFoot.classList.remove("hidden");
+        if (admFoot) admFoot.classList.add("hidden");
+        if (!skipHistory && window.location.pathname === "/admin") {
+          window.history.replaceState({}, "", "/");
+        }
+      }
+    }
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const initialMode = (window.location.pathname === "/admin" || urlParams.get("login") === "admin") ? "admin" : "member";
+    setLoginMode(initialMode, true);
 
     initGoogleAuth();
     if (AUTH_TOKEN || ADMIN_PIN) {

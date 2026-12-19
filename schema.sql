@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS settings (
     flex_loan_max REAL DEFAULT 100000,
     opening_corpus_adjustment REAL DEFAULT 0,
     admin_pin TEXT DEFAULT '1234',
-    admin_email TEXT DEFAULT '',
+    admin_email TEXT DEFAULT 'pragatiparaclub@gmail.com',
     google_client_id TEXT DEFAULT '',
     exit_profit_share_mode TEXT DEFAULT 'EQUAL',
     app_mode TEXT DEFAULT 'DRAFT' -- 'DRAFT' (testing/simulation, no audit trail) or 'PROD' (live official ledger with full audit trail)
