@@ -1987,21 +1987,21 @@ const HTML_UI = `<!DOCTYPE html>
         <div id="googleBtnWrapper" class="flex justify-center min-h-[44px]"></div>
 
         <!-- Banner shown when Google Client ID is NOT configured yet -->
-        <div id="googleNotConfiguredMsg" class="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-left space-y-2">
+        <div id="googleNotConfiguredMsg" class="hidden p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-left space-y-2">
           <div class="flex items-start gap-2 text-amber-900 text-xs">
             <span class="text-base leading-none">⚙️</span>
             <div>
               <b class="font-bold text-amber-950">Google OAuth Client ID Not Set</b>
               <p class="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
-                Google requires a valid Client ID for real OAuth sign-in.
+                Google Sign-In requires a valid Client ID. Please contact the Club Administrator if unavailable.
               </p>
             </div>
           </div>
-          <div class="flex items-center gap-2 pt-1 border-t border-amber-200/60">
+          <div id="googleConfigBtnRow" class="hidden flex items-center gap-2 pt-1 border-t border-amber-200/60">
             <button type="button" onclick="openGoogleConfigModal()" class="text-xs bg-amber-700 hover:bg-amber-800 text-white font-bold px-3 py-1.5 rounded-lg shadow-sm transition">
               ⚙️ Configure Client ID
             </button>
-            <span class="text-[11px] text-amber-700">Required for sign-in</span>
+            <span class="text-[11px] text-amber-700">Admin configuration</span>
           </div>
         </div>
       </div>
@@ -3550,6 +3550,8 @@ const HTML_UI = `<!DOCTYPE html>
         if (title) title.innerText = "Pragati Ledger — Admin Login";
         if (sub) sub.innerText = "Sign in with Admin Google account or Admin Password";
         if (adminSec) adminSec.classList.remove("hidden");
+        const cfgBtnRow = document.getElementById("googleConfigBtnRow");
+        if (cfgBtnRow) cfgBtnRow.classList.remove("hidden");
         if (memFoot) memFoot.classList.add("hidden");
         if (admFoot) admFoot.classList.remove("hidden");
         if (!skipHistory && window.location.pathname !== "/admin") {
@@ -3563,6 +3565,8 @@ const HTML_UI = `<!DOCTYPE html>
         if (title) title.innerText = "Pragati Ledger — Member Login";
         if (sub) sub.innerText = "Sign in with your approved Google account";
         if (adminSec) adminSec.classList.add("hidden");
+        const cfgBtnRow = document.getElementById("googleConfigBtnRow");
+        if (cfgBtnRow) cfgBtnRow.classList.add("hidden");
         if (memFoot) memFoot.classList.remove("hidden");
         if (admFoot) admFoot.classList.add("hidden");
         if (!skipHistory && window.location.pathname === "/admin") {
@@ -3720,7 +3724,13 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("cfgSaving").value = s.monthly_saving_amount;
       document.getElementById("cfgMaxSavingsPct").value = s.max_loan_savings_pct || 200;
       document.getElementById("cfgExitMode").value = s.exit_profit_share_mode || "EQUAL";
-      document.getElementById("cfgGoogleClientId").value = s.google_client_id || "";
+      if (s.google_client_id) {
+        document.getElementById("cfgGoogleClientId").value = s.google_client_id;
+      } else if (window.APP_CONFIG && window.APP_CONFIG.google_client_id) {
+        document.getElementById("cfgGoogleClientId").value = window.APP_CONFIG.google_client_id;
+      } else {
+        document.getElementById("cfgGoogleClientId").value = "";
+      }
       document.getElementById("cfgAdminEmail").value = s.admin_email || "";
       document.getElementById("cfgEmiMax").value = s.emi_loan_max;
       document.getElementById("cfgFlexMax").value = s.flex_loan_max;
@@ -3741,7 +3751,9 @@ const HTML_UI = `<!DOCTYPE html>
         if (!meetEffInput.value || meetEffInput.value < nextMoStr) meetEffInput.value = nextMoStr;
       }
 
-      window.APP_CONFIG.google_client_id = s.google_client_id || "";
+      if (s.google_client_id) {
+        window.APP_CONFIG.google_client_id = s.google_client_id;
+      }
       initGoogleAuth();
 
       // Rates Table
@@ -4758,7 +4770,8 @@ const HTML_UI = `<!DOCTYPE html>
         opening_corpus_adjustment: Number(document.getElementById("cfgAdj").value),
         admin_pin: document.getElementById("cfgPin").value,
       });
-      window.APP_CONFIG.google_client_id = document.getElementById("cfgGoogleClientId").value.trim();
+      const newCid = document.getElementById("cfgGoogleClientId").value.trim();
+      if (newCid) window.APP_CONFIG.google_client_id = newCid;
       initGoogleAuth();
       alert("Group Settings Successfully Updated!");
       loadApp();
