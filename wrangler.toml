@@ -4,8 +4,8 @@ compatibility_date = "2026-11-01"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "sangha_db"
-database_id = "2212128f-f330-4a12-9f1b-6d6ad8905d6a"
+database_name = "pragati_db"
+database_id = "b66f5ee8-fece-470f-8b88-8f79bda6e3c4"
 
 # Automated Monthly Email Reminder on the 1st of every month at 08:30 AM IST (03:00 UTC)
 [triggers]
