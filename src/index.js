@@ -4806,7 +4806,7 @@ const HTML_UI = `<!DOCTYPE html>
     }
 
     function openClearAllModal() {
-      if (!confirm("⚠️ WARNING (Confirmation 1 of 2):\n\nAre you sure you want to clear all club ledger, loans, payments, and audit data?")) {
+      if (!confirm("⚠️ WARNING (Confirmation 1 of 2):\\n\\nAre you sure you want to clear all club ledger, loans, payments, and audit data?")) {
         return;
       }
       document.getElementById("clearConfirmPhrase").value = "";
