@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS settings (
     prev_meeting_day INTEGER DEFAULT 15,
     meeting_day_effective_from TEXT DEFAULT '2015-01',
     ledger_start_month TEXT DEFAULT '2027-01',
+    razorpay_key_id TEXT DEFAULT '',
     app_mode TEXT DEFAULT 'DRAFT' -- 'DRAFT' (testing/simulation, no audit trail) or 'PROD' (live official ledger with full audit trail)
 );
 
@@ -176,4 +177,28 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     entity TEXT NOT NULL,
     entity_id INTEGER,
     details TEXT NOT NULL
+);
+
+-- Payment Requests & Online / Cash Reference Verification Queue
+CREATE TABLE IF NOT EXISTS payment_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member_id INTEGER NOT NULL,
+    cycle_month TEXT NOT NULL,
+    payment_mode TEXT NOT NULL CHECK (payment_mode IN ('CASH', 'PHONEPE', 'UPI', 'BANK_TRANSFER', 'RAZORPAY')),
+    reference_id TEXT DEFAULT '',
+    razorpay_order_id TEXT DEFAULT '',
+    razorpay_payment_id TEXT DEFAULT '',
+    amount REAL NOT NULL,
+    saving_amount REAL DEFAULT 0,
+    loan_principal_amount REAL DEFAULT 0,
+    loan_interest_amount REAL DEFAULT 0,
+    late_penalty_amount REAL DEFAULT 0,
+    absence_fine_amount REAL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    status TEXT DEFAULT 'PENDING_VERIFICATION' CHECK (status IN ('PENDING_VERIFICATION', 'APPROVED', 'REJECTED')),
+    reviewed_by TEXT DEFAULT '',
+    reviewed_at TEXT DEFAULT '',
+    review_notes TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (member_id) REFERENCES members(id)
 );

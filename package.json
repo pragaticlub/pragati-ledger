@@ -4,12 +4,14 @@
   "private": true,
   "description": "Cloudflare Workers + D1 Savings & Credit Group Management App with Effective-Dated Rates & Penalties",
   "scripts": {
+    "build:css": "tailwindcss -i ./src/input.css -o ./src/styles.css --minify && node -e \"const fs=require('fs');fs.writeFileSync('src/styles.js','export const COMPILED_CSS='+JSON.stringify(fs.readFileSync('src/styles.css','utf8'))+';\\n')\"",
     "dev": "wrangler dev --port 8788",
-    "deploy": "wrangler deploy",
+    "deploy": "npm run build:css && wrangler deploy",
     "db:init:local": "wrangler d1 execute sangha_db --local --file=./schema.sql",
     "db:init:remote": "wrangler d1 execute sangha_db --remote --file=./schema.sql"
   },
   "devDependencies": {
+    "tailwindcss": "^3.4.19",
     "wrangler": "^3.90.0"
   }
 }

@@ -1,7 +1,18 @@
+import { COMPILED_CSS } from "./styles.js";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    if (path === "/styles.css" && request.method === "GET") {
+      return new Response(COMPILED_CSS, {
+        headers: {
+          "Content-Type": "text/css;charset=UTF-8",
+          "Cache-Control": "public, max-age=3600",
+        },
+      });
+    }
 
     if ((path === "/" || path === "/admin") && request.method === "GET") {
       let clientId = env.GOOGLE_CLIENT_ID || "";
@@ -152,6 +163,7 @@ export default {
                 monthly_saving_amount: dashData.settings.monthly_saving_amount,
                 max_loan_savings_pct: dashData.settings.max_loan_savings_pct,
                 ledger_start_month: dashData.settings.ledger_start_month || "2027-01",
+                razorpay_key_id: dashData.settings.razorpay_key_id || "",
               },
               activeRulesForCycle: dashData.activeRulesForCycle,
               summary: dashData.summary,
@@ -160,6 +172,97 @@ export default {
           }
 
           return jsonResponse({ role: "ADMIN", ...dashData });
+        }
+
+        // Member Payment Request Submission (Only active when Razorpay / Online mode is configured; otherwise offline Admin-only)
+        if (path === "/api/member/payment-request" && request.method === "POST") {
+          if (auth.role === "MEMBER" && !(settings.razorpay_key_id || "").trim()) {
+            return jsonResponse({
+              error: "Offline Mode: Online payment is not configured. Only the Club Administrator can mark payment entries done."
+            }, 403);
+          }
+          const body = await request.json();
+          const mId = auth.role === "MEMBER" ? auth.member.id : Number(body.member_id || 0);
+          if (!mId) return jsonResponse({ error: "Member ID is required." }, 400);
+
+          const cycleMonth = (body.cycle_month || getCurrentCycle()).trim();
+          const mode = (body.payment_mode || "PHONEPE").toUpperCase().trim();
+          const refId = (body.reference_id || "").trim();
+          const rzpOrderId = (body.razorpay_order_id || "").trim();
+          const rzpPaymentId = (body.razorpay_payment_id || "").trim();
+          const amount = Number(body.amount || 0);
+
+          if (amount <= 0) return jsonResponse({ error: "Payment amount must be greater than 0." }, 400);
+          if (mode !== "CASH" && !refId && !rzpPaymentId) {
+            return jsonResponse({ error: "Please enter a PhonePe / UPI / Bank / Razorpay Reference ID." }, 400);
+          }
+
+          const ins = await env.DB.prepare(`
+            INSERT INTO payment_requests (
+              member_id, cycle_month, payment_mode, reference_id, razorpay_order_id, razorpay_payment_id,
+              amount, saving_amount, loan_principal_amount, loan_interest_amount, late_penalty_amount, absence_fine_amount,
+              notes, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_VERIFICATION')
+          `).bind(
+            mId,
+            cycleMonth,
+            mode,
+            refId,
+            rzpOrderId,
+            rzpPaymentId,
+            amount,
+            Number(body.saving_amount || 0),
+            Number(body.loan_principal_amount || 0),
+            Number(body.loan_interest_amount || 0),
+            Number(body.late_penalty_amount || 0),
+            Number(body.absence_fine_amount || 0),
+            (body.notes || "").trim()
+          ).run();
+
+          await logAudit(env.DB, auth, "PAYMENT_REQUEST_SUBMITTED", "PAYMENT_REQUEST", ins.meta.last_row_id, {
+            member_id: mId,
+            cycle_month: cycleMonth,
+            payment_mode: mode,
+            reference_id: refId || rzpPaymentId,
+            amount
+          });
+
+          return jsonResponse({ success: true, request_id: ins.meta.last_row_id });
+        }
+
+        // Razorpay Order Creation (Requires RAZORPAY_KEY_SECRET + settings.razorpay_key_id)
+        if (path === "/api/member/razorpay-order" && request.method === "POST") {
+          const body = await request.json();
+          const keyId = (settings.razorpay_key_id || "").trim();
+          const keySecret = (env.RAZORPAY_KEY_SECRET || "").trim();
+          if (!keyId || !keySecret) {
+            return jsonResponse({
+              error: "Razorpay Key ID / Secret not configured yet. Please pay via PhonePe / UPI / Cash and submit your Reference ID for Admin verification.",
+              unconfigured: true
+            }, 400);
+          }
+
+          const amountPaise = Math.round(Number(body.amount || 0) * 100);
+          if (amountPaise < 100) return jsonResponse({ error: "Minimum Razorpay amount is ₹1." }, 400);
+
+          const basicAuth = btoa(`${keyId}:${keySecret}`);
+          const rzpRes = await fetch("https://api.razorpay.com/v1/orders", {
+            method: "POST",
+            headers: {
+              "Authorization": `Basic ${basicAuth}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              amount: amountPaise,
+              currency: "INR",
+              receipt: `pragati_${auth.member ? auth.member.id : 0}_${Date.now()}`
+            })
+          });
+          const rzpData = await rzpRes.json();
+          if (!rzpRes.ok) {
+            return jsonResponse({ error: rzpData.error?.description || "Razorpay order creation failed." }, 400);
+          }
+          return jsonResponse({ success: true, order_id: rzpData.id, amount: rzpData.amount, key_id: keyId });
         }
 
         // ====================================================================
@@ -221,7 +324,8 @@ export default {
               admin_email = ?,
               google_client_id = ?,
               exit_profit_share_mode = ?,
-              ledger_start_month = ?
+              ledger_start_month = ?,
+              razorpay_key_id = ?
             WHERE id = 1
           `).bind(
             body.group_name || "Pragati Ledger",
@@ -234,7 +338,8 @@ export default {
             (body.admin_email || "").toLowerCase().trim(),
             body.google_client_id || "",
             body.exit_profit_share_mode || "EQUAL",
-            body.ledger_start_month || settings.ledger_start_month || "2027-01"
+            body.ledger_start_month || settings.ledger_start_month || "2027-01",
+            (body.razorpay_key_id !== undefined ? body.razorpay_key_id : (settings.razorpay_key_id || "")).trim()
           ).run();
 
           await logAudit(env.DB, auth, "SETTINGS_UPDATED", "SETTINGS", 1, {
@@ -386,7 +491,190 @@ export default {
             return jsonResponse({ success: true, message: `Simulated Missed Payment & recalculated fines for ${count} members as of ${asOf}.` });
           }
 
+          if (action === "CREATE_DUMMY_MEMBERS") {
+            const count = Math.min(Math.max(1, Number(body.count || 12)), 20);
+            const initSav = Math.max(0, Number(body.initial_savings || 10000));
+            const withLoans = Boolean(body.with_loans);
+            let created = 0;
+
+            for (let i = 1; i <= count; i++) {
+              const email = `dummy${i}@pragati.sim`;
+              const existing = await env.DB.prepare("SELECT id FROM members WHERE LOWER(email) = ?").bind(email).first();
+              let memId = existing ? existing.id : null;
+              if (!memId) {
+                const ins = await env.DB.prepare(
+                  "INSERT INTO members (name, email, phone, historical_savings, active, is_approved) VALUES (?, ?, ?, ?, 1, 1)"
+                ).bind(`Dummy Member ${i}`, email, `99000000${String(i).padStart(2, "0")}`, initSav).run();
+                memId = ins.meta.last_row_id;
+                created++;
+              }
+              if (withLoans && i <= 4) {
+                const hasEmi = await env.DB.prepare("SELECT id FROM loans WHERE member_id = ? AND loan_type = 'EMI' AND status = 'ACTIVE'").bind(memId).first();
+                if (!hasEmi && i <= 2) {
+                  await env.DB.prepare(`
+                    INSERT INTO loans (member_id, loan_type, principal_amount, outstanding_principal, interest_rate, tenure_months, emi_amount, start_date, status, use_dynamic_rate)
+                    VALUES (?, 'EMI', 12000, 12000, 10, 12, 1055, ?, 'ACTIVE', 1)
+                  `).bind(memId, `${cycle}-01`).run();
+                }
+                const hasFlex = await env.DB.prepare("SELECT id FROM loans WHERE member_id = ? AND loan_type = 'FLEX' AND status = 'ACTIVE'").bind(memId).first();
+                if (!hasFlex && i >= 3) {
+                  await env.DB.prepare(`
+                    INSERT INTO loans (member_id, loan_type, principal_amount, outstanding_principal, interest_rate, tenure_months, emi_amount, start_date, status, use_dynamic_rate)
+                    VALUES (?, 'FLEX', 10000, 10000, 1, 0, 0, ?, 'ACTIVE', 1)
+                  `).bind(memId, `${cycle}-01`).run();
+                }
+              }
+            }
+
+            await ensureMonthlyLedger(env.DB, cycle, asOf);
+            await recalculatePendingCycle(env.DB, cycle, asOf);
+            await logAudit(env.DB, auth, "SIMULATE_DUMMY_MEMBERS", "MEMBER", null, { created, withLoans, initSav });
+            return jsonResponse({ success: true, message: `Created/synced ${created} dummy member(s) for simulation (cycle ${cycle}).` });
+          }
+
+          if (action === "SIMULATE_ABSENCE") {
+            const activeAbsenceFine = await getEffectiveRate(env.DB, "ABSENCE_FINE", `${cycle}-01`, 100);
+            let marked = 0;
+            for (let idx = 0; idx < rows.results.length; idx++) {
+              // Mark every 3rd member (or at least 1st member) absent for simulation
+              if (idx % 3 === 0) {
+                const r = rows.results[idx];
+                const totalDue = r.saving_due + r.loan_principal_due + r.loan_interest_due + r.late_penalty_due + activeAbsenceFine;
+                const totalPaid = r.saving_paid + r.loan_principal_paid + r.loan_interest_paid + r.late_penalty_paid + r.absence_fine_paid;
+                const st = totalPaid >= totalDue ? "PAID" : (totalPaid > 0 ? "PARTIAL" : "PENDING");
+                await env.DB.prepare(`
+                  UPDATE monthly_ledger SET attended = 0, absence_fine_due = ?, applied_absence_fine_rate = ?, status = ? WHERE id = ?
+                `).bind(activeAbsenceFine, activeAbsenceFine, st, r.id).run();
+                marked++;
+              }
+            }
+            await logAudit(env.DB, auth, "SIMULATE_ABSENCE", "LEDGER", null, { cycle, marked, absence_fine: activeAbsenceFine });
+            return jsonResponse({ success: true, message: `Simulated Absence (₹${activeAbsenceFine} A/F) for ${marked} member(s) in ${cycle}.` });
+          }
+
+          if (action === "SIMULATE_PAYMENT_REQUEST") {
+            const firstRow = rows.results[0];
+            if (!firstRow) return jsonResponse({ error: "No members in cycle to simulate payment request." }, 400);
+            const savAmt = Math.max(0, (firstRow.saving_due || 0) - (firstRow.saving_paid || 0));
+            const prinAmt = Math.max(0, (firstRow.loan_principal_due || 0) - (firstRow.loan_principal_paid || 0));
+            const intAmt = Math.max(0, (firstRow.loan_interest_due || 0) - (firstRow.loan_interest_paid || 0));
+            const penAmt = Math.max(0, (firstRow.late_penalty_due || 0) - (firstRow.late_penalty_paid || 0));
+            const absAmt = Math.max(0, (firstRow.absence_fine_due || 0) - (firstRow.absence_fine_paid || 0));
+            const totalAmt = savAmt + prinAmt + intAmt + penAmt + absAmt || 1000;
+            const refId = `PP_SIM_${Date.now().toString().slice(-6)}`;
+
+            await env.DB.prepare(`
+              INSERT INTO payment_requests (
+                member_id, cycle_month, payment_mode, reference_id, amount,
+                saving_amount, loan_principal_amount, loan_interest_amount, late_penalty_amount, absence_fine_amount,
+                notes, status
+              ) VALUES (?, ?, 'PHONEPE', ?, ?, ?, ?, ?, ?, ?, 'Simulated PhonePe payment for Admin verification', 'PENDING_VERIFICATION')
+            `).bind(firstRow.member_id, cycle, refId, totalAmt, savAmt, prinAmt, intAmt, penAmt, absAmt).run();
+
+            return jsonResponse({ success: true, message: `Simulated PhonePe payment request (Ref: ${refId}, ₹${totalAmt}) awaiting Admin approval.` });
+          }
+
           return jsonResponse({ error: "Unknown simulation action." }, 400);
+        }
+
+        // Admin Payment Verification & Approval (Cash / PhonePe / UPI / Razorpay)
+        if (path === "/api/admin/payment-requests/review" && request.method === "POST") {
+          const { request_id, action, review_notes } = await request.json();
+          const pr = await env.DB.prepare("SELECT * FROM payment_requests WHERE id = ?").bind(request_id).first();
+          if (!pr) return jsonResponse({ error: "Payment request not found." }, 404);
+          if (pr.status !== "PENDING_VERIFICATION") {
+            return jsonResponse({ error: `Request is already ${pr.status}.` }, 400);
+          }
+
+          const nowIso = new Date().toISOString();
+          const reviewer = (auth.user && auth.user.email) || "admin@pragati.local";
+
+          if (action === "REJECT") {
+            await env.DB.prepare(`
+              UPDATE payment_requests SET status = 'REJECTED', reviewed_by = ?, reviewed_at = ?, review_notes = ? WHERE id = ?
+            `).bind(reviewer, nowIso, review_notes || "Rejected by Admin", pr.id).run();
+            await logAudit(env.DB, auth, "PAYMENT_REQUEST_REJECTED", "PAYMENT_REQUEST", pr.id, {
+              member_id: pr.member_id, cycle_month: pr.cycle_month, amount: pr.amount, reference_id: pr.reference_id, review_notes
+            });
+            return jsonResponse({ success: true, status: "REJECTED" });
+          }
+
+          if (action === "APPROVE") {
+            await ensureMonthlyLedger(env.DB, pr.cycle_month);
+            const row = await env.DB.prepare(
+              "SELECT * FROM monthly_ledger WHERE cycle_month = ? AND member_id = ?"
+            ).bind(pr.cycle_month, pr.member_id).first();
+
+            if (row) {
+              let addSav = Number(pr.saving_amount || 0);
+              let addPrin = Number(pr.loan_principal_amount || 0);
+              let addInt = Number(pr.loan_interest_amount || 0);
+              let addPen = Number(pr.late_penalty_amount || 0);
+              let addAbs = Number(pr.absence_fine_amount || 0);
+
+              // If lump-sum amount was given without itemized split, allocate across dues automatically
+              if (addSav + addPrin + addInt + addPen + addAbs === 0 && pr.amount > 0) {
+                let rem = Number(pr.amount);
+                const alloc = (due, paid) => {
+                  const need = Math.max(0, due - paid);
+                  const take = Math.min(rem, need);
+                  rem -= take;
+                  return take;
+                };
+                addSav = alloc(row.saving_due, row.saving_paid);
+                addPrin = alloc(row.loan_principal_due, row.loan_principal_paid);
+                addInt = alloc(row.loan_interest_due, row.loan_interest_paid);
+                addPen = alloc(row.late_penalty_due, row.late_penalty_paid);
+                addAbs = alloc(row.absence_fine_due, row.absence_fine_paid);
+                if (rem > 0) addSav += rem;
+              }
+
+              const newSavPaid = Number(row.saving_paid || 0) + addSav;
+              const newPrinPaid = Number(row.loan_principal_paid || 0) + addPrin;
+              const newIntPaid = Number(row.loan_interest_paid || 0) + addInt;
+              const newPenPaid = Number(row.late_penalty_paid || 0) + addPen;
+              const newAbsPaid = Number(row.absence_fine_paid || 0) + addAbs;
+
+              const totalDue = row.saving_due + row.loan_principal_due + row.loan_interest_due + row.late_penalty_due + row.absence_fine_due;
+              const totalPaid = newSavPaid + newPrinPaid + newIntPaid + newPenPaid + newAbsPaid;
+              const newStatus = totalPaid >= totalDue ? "PAID" : (totalPaid > 0 ? "PARTIAL" : "PENDING");
+
+              if (addPrin > 0) {
+                const activeLoan = await env.DB.prepare(
+                  "SELECT * FROM loans WHERE member_id = ? AND status = 'ACTIVE' ORDER BY id ASC LIMIT 1"
+                ).bind(pr.member_id).first();
+                if (activeLoan) {
+                  const newOut = Math.max(0, activeLoan.outstanding_principal - addPrin);
+                  await env.DB.prepare("UPDATE loans SET outstanding_principal = ?, status = ? WHERE id = ?")
+                    .bind(newOut, newOut === 0 ? "CLOSED" : "ACTIVE", activeLoan.id).run();
+                }
+              }
+
+              await env.DB.prepare(`
+                UPDATE monthly_ledger
+                SET saving_paid = ?, loan_principal_paid = ?, loan_interest_paid = ?,
+                    late_penalty_paid = ?, absence_fine_paid = ?, status = ?, paid_date = ?
+                WHERE id = ?
+              `).bind(
+                newSavPaid, newPrinPaid, newIntPaid, newPenPaid, newAbsPaid, newStatus,
+                newStatus === "PAID" ? nowIso.split("T")[0] : row.paid_date,
+                row.id
+              ).run();
+            }
+
+            await env.DB.prepare(`
+              UPDATE payment_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = ?, review_notes = ? WHERE id = ?
+            `).bind(reviewer, nowIso, review_notes || "Verified & Approved by Admin", pr.id).run();
+
+            await logAudit(env.DB, auth, "PAYMENT_REQUEST_APPROVED", "PAYMENT_REQUEST", pr.id, {
+              member_id: pr.member_id, cycle_month: pr.cycle_month, payment_mode: pr.payment_mode,
+              reference_id: pr.reference_id || pr.razorpay_payment_id, amount: pr.amount
+            });
+
+            return jsonResponse({ success: true, status: "APPROVED" });
+          }
+
+          return jsonResponse({ error: "Invalid action." }, 400);
         }
 
         // Danger Zone: Clear All Data with Double Verification (Admin Only)
@@ -403,6 +691,7 @@ export default {
           await env.DB.prepare("DELETE FROM loan_payments").run();
           await env.DB.prepare("DELETE FROM loans").run();
           await env.DB.prepare("DELETE FROM member_exits").run();
+          await env.DB.prepare("DELETE FROM payment_requests").run();
           await env.DB.prepare("DELETE FROM audit_logs").run();
           await env.DB.prepare("UPDATE members SET historical_savings = 0").run();
 
@@ -617,6 +906,105 @@ export default {
             members_imported: importedCount,
             loans_imported: loansImported,
             ledger_start_month: startMonth
+          });
+        }
+
+        // Batch Import Month-by-Month Historical Ledger (e.g. 2015-09 to 2026-12)
+        if (path === "/api/historical/import-monthly" && request.method === "POST") {
+          const body = await request.json();
+          const rows = Array.isArray(body.rows) ? body.rows : [];
+          if (rows.length === 0) return jsonResponse({ error: "No monthly history rows provided." }, 400);
+
+          const startMonth = settings.ledger_start_month || "2027-01";
+          if (body.clear_pre_start_ledger) {
+            await env.DB.prepare("DELETE FROM monthly_ledger WHERE cycle_month < ?").bind(startMonth).run();
+          }
+
+          // Cache/resolve all members by email/name
+          const existingMembers = await env.DB.prepare("SELECT * FROM members").all();
+          const memberMapByEmail = {};
+          const memberMapByName = {};
+          for (const m of existingMembers.results) {
+            if (m.email) memberMapByEmail[m.email.toLowerCase().trim()] = m.id;
+            if (m.name) memberMapByName[m.name.toLowerCase().trim()] = m.id;
+          }
+
+          const touchedMemberIds = new Set();
+          const stmts = [];
+
+          for (const r of rows) {
+            const cycle = (r.cycle_month || "").trim();
+            const name = (r.member_name || "").trim();
+            if (!/^\d{4}-\d{2}$/.test(cycle) || !name) continue;
+
+            const email = (r.email || `${name.toLowerCase().replace(/[^a-z0-9]/g, "")}@pragati.local`).toLowerCase().trim();
+            let memberId = memberMapByEmail[email] || memberMapByName[name.toLowerCase()];
+
+            if (!memberId) {
+              const ins = await env.DB.prepare(
+                "INSERT INTO members (name, email, phone, historical_savings, active, is_approved) VALUES (?, ?, '', 0, 1, 1)"
+              ).bind(name, email).run();
+              memberId = ins.meta.last_row_id;
+              memberMapByEmail[email] = memberId;
+              memberMapByName[name.toLowerCase()] = memberId;
+            }
+            touchedMemberIds.add(memberId);
+
+            const savDue = Number(r.saving_due !== undefined ? r.saving_due : (r.saving_paid || 1000));
+            const savPaid = Number(r.saving_paid || 0);
+            const prinDue = Number(r.loan_principal_due !== undefined ? r.loan_principal_due : (r.loan_principal_paid || 0));
+            const prinPaid = Number(r.loan_principal_paid || 0);
+            const intDue = Number(r.loan_interest_due !== undefined ? r.loan_interest_due : (r.loan_interest_paid || 0));
+            const intPaid = Number(r.loan_interest_paid || 0);
+            const penDue = Number(r.late_penalty_due !== undefined ? r.late_penalty_due : (r.late_penalty_paid || 0));
+            const penPaid = Number(r.late_penalty_paid || 0);
+            const absDue = Number(r.absence_fine_due !== undefined ? r.absence_fine_due : (r.absence_fine_paid || 0));
+            const absPaid = Number(r.absence_fine_paid || 0);
+            const attended = r.attended !== undefined ? (Number(r.attended) ? 1 : 0) : (absDue > 0 ? 0 : 1);
+
+            const totalDue = savDue + prinDue + intDue + penDue + absDue;
+            const totalPaid = savPaid + prinPaid + intPaid + penPaid + absPaid;
+            const status = r.status || (totalPaid >= totalDue ? "PAID" : (totalPaid > 0 ? "PARTIAL" : "PENDING"));
+            const paidDate = r.paid_date || (status === "PAID" ? `${cycle}-15` : null);
+
+            stmts.push(
+              env.DB.prepare("DELETE FROM monthly_ledger WHERE cycle_month = ? AND member_id = ?").bind(cycle, memberId),
+              env.DB.prepare(`
+                INSERT INTO monthly_ledger (
+                  cycle_month, member_id, attended, saving_due, saving_paid,
+                  loan_principal_due, loan_principal_paid, loan_interest_due, loan_interest_paid,
+                  late_penalty_due, late_penalty_paid, absence_fine_due, absence_fine_paid,
+                  status, paid_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).bind(
+                cycle, memberId, attended, savDue, savPaid,
+                prinDue, prinPaid, intDue, intPaid,
+                penDue, penPaid, absDue, absPaid,
+                status, paidDate
+              )
+            );
+          }
+
+          // Execute in chunks of 50 statements for fast D1 batching
+          for (let i = 0; i < stmts.length; i += 50) {
+            await env.DB.batch(stmts.slice(i, i + 50));
+          }
+
+          if (body.zero_historical_savings) {
+            for (const mId of touchedMemberIds) {
+              await env.DB.prepare("UPDATE members SET historical_savings = 0 WHERE id = ?").bind(mId).run();
+            }
+          }
+
+          await logAudit(env.DB, auth, "HISTORICAL_MONTHLY_IMPORTED", "LEDGER", null, {
+            rows_imported: stmts.length / 2,
+            members_count: touchedMemberIds.size
+          });
+
+          return jsonResponse({
+            success: true,
+            rows_imported: stmts.length / 2,
+            members_count: touchedMemberIds.size
           });
         }
 
@@ -1674,6 +2062,14 @@ async function getMemberPersonalData(DB, memberId, requestedCycle = null, asOfDa
     SELECT * FROM loan_payments WHERE member_id = ? ORDER BY payment_date DESC LIMIT 15
   `).bind(memberId).all();
 
+  let myPaymentRequests = [];
+  try {
+    const prRes = await DB.prepare(`
+      SELECT * FROM payment_requests WHERE member_id = ? ORDER BY id DESC LIMIT 15
+    `).bind(memberId).all();
+    myPaymentRequests = prRes.results || [];
+  } catch (_) {}
+
   const currentRow = dashData.ledger.find(r => r.member_id === memberId)
     || myLedgerHistory.results.find(r => r.cycle_month === cycle)
     || null;
@@ -1704,6 +2100,7 @@ async function getMemberPersonalData(DB, memberId, requestedCycle = null, asOfDa
     pendingMonthsRows,
     ledgerHistory: myLedgerHistory.results,
     paymentHistory: myPaymentHistory.results,
+    myPaymentRequests,
     clubSummary: {
       totalCollectedToday: dashData.summary.totalCollectedToday,
       totalGroupNetWorth: dashData.summary.totalGroupNetWorth,
@@ -2146,12 +2543,25 @@ async function getDashboardData(DB, cycle, asOfDate = null) {
   const cycleNewLoansIssued = Number(cycleNewLoansRow?.issued_sum || 0);
   const openingCashBalance = cashInHand - cycleTotalCollection + cycleNewLoansIssued;
 
+  let pendingPaymentRequests = [];
+  try {
+    const prQ = await DB.prepare(`
+      SELECT pr.*, m.name as member_name, m.email as member_email
+      FROM payment_requests pr
+      JOIN members m ON pr.member_id = m.id
+      WHERE pr.status = 'PENDING_VERIFICATION'
+      ORDER BY pr.id DESC
+    `).all();
+    pendingPaymentRequests = prQ.results || [];
+  } catch (_) {}
+
   return {
     cycle,
     cycleDate,
     asOfDate: asOf,
     meetingDateForCycle: getMeetingDateForCycle(settings, cycle),
     settings,
+    pendingPaymentRequests,
     tallySummary: {
       cycleSavingPaid,
       cyclePrinPaid,
@@ -2268,9 +2678,13 @@ const HTML_UI = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Pragati Ledger — Group Financial System</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/styles.css" />
   <!-- Google Identity Services -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <!-- Razorpay Checkout -->
+  <script src="https://checkout.razorpay.com/v1/checkout.js" async defer></script>
+  <!-- SheetJS for Excel (.xlsx/.xls) Import & Export -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" async defer></script>
 </head>
 <body class="bg-slate-50 text-slate-800 font-sans pb-16">
 
@@ -2413,7 +2827,35 @@ const HTML_UI = `<!DOCTYPE html>
         </div>
       </div>
       <div class="flex items-center gap-2">
-        <input type="month" id="cyclePicker" onchange="loadApp()" class="bg-emerald-950 text-white text-xs rounded-lg px-2.5 py-1.5 border border-emerald-600 focus:outline-none" />
+        <input type="hidden" id="cyclePicker" />
+        <div id="cyclePickerContainer" class="relative flex items-center bg-emerald-950 rounded-xl border border-emerald-600/80 shadow-inner">
+          <button type="button" onclick="shiftCycle(-1)" title="Previous Month" class="px-2 py-1.5 text-emerald-200 hover:text-white hover:bg-emerald-900 rounded-l-xl text-xs font-bold transition">
+            &lsaquo;
+          </button>
+          <button type="button" onclick="toggleCyclePopover()" class="px-2.5 py-1.5 text-white text-xs font-bold flex items-center gap-1.5 hover:bg-emerald-900 transition">
+            <span id="cyclePickerLabel">Jan 2027</span>
+            <svg class="w-3.5 h-3.5 text-emerald-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+            </svg>
+          </button>
+          <button type="button" onclick="shiftCycle(1)" title="Next Month" class="px-2 py-1.5 text-emerald-200 hover:text-white hover:bg-emerald-900 rounded-r-xl text-xs font-bold transition">
+            &rsaquo;
+          </button>
+
+          <!-- Month/Year Quick Grid Popover -->
+          <div id="cyclePopover" class="hidden absolute right-0 top-full mt-2 w-64 bg-white text-slate-800 rounded-2xl shadow-2xl border border-slate-200 p-3 z-50">
+            <div class="flex items-center justify-between mb-2.5 pb-2 border-b border-slate-100">
+              <button type="button" onclick="changePopoverYear(-1)" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">&lsaquo;</button>
+              <span id="cyclePopoverYear" class="font-black text-sm text-slate-900">2027</span>
+              <button type="button" onclick="changePopoverYear(1)" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">&rsaquo;</button>
+            </div>
+            <div id="cyclePopoverMonths" class="grid grid-cols-3 gap-1.5 text-xs"></div>
+            <div class="mt-2.5 pt-2 border-t border-slate-100 flex justify-between items-center text-[11px]">
+              <button type="button" onclick="jumpToStartOrCurrentCycle('START')" class="text-emerald-700 hover:underline font-bold">Start Month</button>
+              <button type="button" onclick="jumpToStartOrCurrentCycle('TODAY')" class="text-indigo-700 hover:underline font-bold">This Month</button>
+            </div>
+          </div>
+        </div>
         <button id="btnEmailAlerts" onclick="sendEmails()" class="bg-amber-400 hover:bg-amber-500 text-slate-950 font-bold text-xs px-3 py-1.5 rounded-lg shadow transition">
           Email Alerts
         </button>
@@ -2434,6 +2876,7 @@ const HTML_UI = `<!DOCTYPE html>
         </button>
         <button onclick="switchTab('settlement')" id="tab-settlement" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Group Closure Sheet</button>
         <button onclick="switchTab('import')" id="tab-import" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Import &amp; Tally</button>
+        <button onclick="switchTab('simulate')" id="tab-simulate" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">🧪 Simulate</button>
         <button onclick="switchTab('settings')" id="tab-settings" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Rules & Config</button>
         <button onclick="switchTab('audit')" id="tab-audit" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Audit Trail</button>
       </div>
@@ -2494,10 +2937,18 @@ const HTML_UI = `<!DOCTYPE html>
         </div>
         <div class="flex items-center gap-2">
           <span id="memDueStatus" class="text-xs font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-800">PENDING</span>
+          <button id="btnMemberPayOnline" onclick="openMemberPayModal()" class="hidden bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl shadow-sm transition">
+            💳 Pay / Submit Ref ID
+          </button>
           <button onclick="toggleMemberDuesDetails()" id="btnToggleMemDetails" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl shadow-sm transition">
             📊 View Detailed Breakup
           </button>
         </div>
+      </div>
+
+      <div id="memOfflineNotice" class="bg-slate-100 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-700 flex items-center gap-2">
+        <span>💵</span>
+        <span><b>Offline Collection Mode:</b> Online payment gateway is not enabled yet. Please pay offline to the Club Administrator, who will mark your payment entry as completed.</span>
       </div>
 
       <div id="memDemandBreakdown" class="p-4 bg-slate-50 rounded-xl border grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-sm">
@@ -2622,6 +3073,33 @@ const HTML_UI = `<!DOCTYPE html>
             </tr>
           </thead>
           <tbody id="memLoansBody" class="divide-y divide-slate-200"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- My Submitted Payment Requests (Visible when Razorpay / Online mode is configured) -->
+    <div id="memPaymentRequestsCard" class="hidden bg-white rounded-2xl border shadow-sm overflow-hidden">
+      <div class="p-4 border-b bg-slate-50 flex justify-between items-center">
+        <div>
+          <h3 class="font-bold text-base text-slate-900">My Payment Submissions &amp; Verification Status</h3>
+          <p class="text-xs text-slate-500">Track Cash, PhonePe, UPI, or Razorpay payments submitted for Admin approval.</p>
+        </div>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left">
+          <thead class="bg-slate-100 text-slate-600 uppercase font-semibold">
+            <tr>
+              <th class="px-4 py-2.5">Cycle</th>
+              <th class="px-3 py-2.5">Mode</th>
+              <th class="px-3 py-2.5">Reference / Txn ID</th>
+              <th class="px-3 py-2.5 text-right">Amount (₹)</th>
+              <th class="px-3 py-2.5 text-center">Status</th>
+              <th class="px-4 py-2.5">Admin Review Notes</th>
+            </tr>
+          </thead>
+          <tbody id="memPaymentRequestsBody" class="divide-y divide-slate-200">
+            <tr><td colspan="6" class="px-4 py-3 text-center text-slate-400">No payment submissions yet.</td></tr>
+          </tbody>
         </table>
       </div>
     </div>
@@ -2763,27 +3241,17 @@ const HTML_UI = `<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- SIMULATION & AS-OF DATE BAR (Test Meeting Date Cutoff Across All Authorized Members) -->
-        <div class="px-4 py-2.5 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-bold text-indigo-950">🧪 Simulation / As-Of Date:</span>
-            <input type="date" id="simAsOfDate" onchange="loadApp()" class="border border-indigo-300 rounded-lg px-2 py-1 text-xs bg-white font-medium" />
-            <span id="simAsOfStatusBadge" class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700">Evaluating</span>
+        <!-- ADMIN PAYMENT VERIFICATION QUEUE (PhonePe / Cash / UPI / Razorpay) -->
+        <div id="pendingPaymentReqBanner" class="hidden bg-indigo-50 border-b border-indigo-200 p-4 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="bg-indigo-600 text-white text-[11px] font-bold px-2.5 py-0.5 rounded-full">
+                💳 <span id="pendingPayReqCount">0</span> Payment(s) Awaiting Verification
+              </span>
+              <span class="text-xs text-indigo-900 font-semibold">Verify Reference ID / Cash receipt before approving into ledger</span>
+            </div>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button onclick="runSimulation('GENERATE_CYCLE')" class="bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold px-2.5 py-1 rounded-lg transition">
-              Sync Cycle
-            </button>
-            <button onclick="runSimulation('PAY_ON_TIME')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
-              Sim: All Paid On Time
-            </button>
-            <button onclick="runSimulation('MARK_MISSED_AND_FINE')" class="bg-amber-600 hover:bg-amber-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
-              Sim: Missed &amp; Apply Fine
-            </button>
-            <button onclick="openSimLoanRepayPrompt()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
-              Sim: Loan Repayment
-            </button>
-          </div>
+          <div id="pendingPayReqList" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
         </div>
 
         <!-- ATTENDANCE & FINE MONITORING SUMMARY -->
@@ -3085,36 +3553,39 @@ const HTML_UI = `<!DOCTYPE html>
 
     <!-- TAB: IMPORT HISTORICAL DATA & CASH TALLY -->
     <section id="view-import" class="tab-view hidden space-y-6">
-      <!-- 1. HISTORICAL DATA TEMPLATE DOWNLOAD, UPLOAD & INLINE EDITOR -->
+      <!-- 1. EXCEL-LIKE HISTORICAL DATA GRID & IMPORT/EXPORT (SEP 2015 – DEC 2026) -->
       <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="font-bold text-lg text-slate-900">Historical Register Import &amp; Baseline Editor</h2>
+            <h2 class="font-bold text-lg text-slate-900">Excel-Like Historical Register &amp; Import (Sep 2015 &rarr; Dec 2026)</h2>
             <p class="text-xs text-slate-500">
-              Download the CSV template, fill in your physical register balances up to Dec 2026, upload &amp; edit inline, and start automated ledger from <b>January 2027</b> (configurable).
+              Download an <b>Excel Workbook (.xlsx)</b> or <b>CSV</b> template, paste directly from Excel/Google Sheets, or edit inline in the spreadsheet grid below.
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <button onclick="downloadHistoricalExcelWorkbook()" class="bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow transition">
+              📊 Download Excel (.xlsx)
+            </button>
             <button onclick="downloadHistoricalTemplate()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow transition">
-              ⬇️ Download CSV Template
+              ⬇️ Download CSV
             </button>
             <button onclick="loadCurrentIntoHistoricalEditor()" class="bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs px-3.5 py-2 rounded-xl border transition">
-              Load Current DB into Editor
+              Load Current DB
             </button>
           </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border text-xs items-end">
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Upload Filled CSV File</label>
-            <input type="file" id="histCsvFile" accept=".csv" onchange="handleHistoricalCsvFile(this)" class="w-full text-xs bg-white border rounded-lg p-1.5" />
+            <label class="block font-semibold text-slate-700 mb-1">Upload Excel (.xlsx/.xls) or CSV</label>
+            <input type="file" id="histCsvFile" accept=".xlsx,.xls,.csv" onchange="handleHistoricalCsvFile(this)" class="w-full text-xs bg-white border rounded-lg p-1.5" />
           </div>
           <div>
             <label class="block font-semibold text-slate-700 mb-1">Ledger Start Month *</label>
             <input type="month" id="histStartMonth" value="2027-01" class="w-full border rounded-lg px-2.5 py-1.5 bg-white font-semibold" />
           </div>
           <div>
-            <label class="block font-semibold text-slate-700 mb-1">Opening Cash / Old Balance (₹)</label>
+            <label class="block font-semibold text-slate-700 mb-1">Opening Cash / Profit Adj. (₹)</label>
             <input type="number" id="histOpeningCash" value="0" class="w-full border rounded-lg px-2.5 py-1.5 bg-white font-semibold" />
           </div>
           <label class="flex items-center gap-2 font-medium text-slate-700 pb-1.5 cursor-pointer">
@@ -3123,36 +3594,123 @@ const HTML_UI = `<!DOCTYPE html>
           </label>
         </div>
 
-        <!-- Editable Historical Preview Table -->
-        <div class="overflow-x-auto border rounded-xl">
-          <table class="w-full text-xs text-left">
-            <thead class="bg-slate-100 text-slate-600 uppercase font-semibold">
-              <tr>
-                <th class="px-2.5 py-2">Member Name</th>
-                <th class="px-2 py-2">Email</th>
-                <th class="px-2 py-2 text-right">Hist. Savings (₹)</th>
-                <th class="px-2 py-2 text-right">EMI Orig (₹)</th>
-                <th class="px-2 py-2 text-right">EMI Outst. (₹)</th>
-                <th class="px-2 py-2 text-right">Monthly EMI (₹)</th>
-                <th class="px-2 py-2 text-right">1% Loan Outst. (₹)</th>
-                <th class="px-2 py-2 text-right">Open Pend. Sav</th>
-                <th class="px-2 py-2 text-right">Open Pen. / A.F.</th>
-                <th class="px-2 py-2 text-center">Del</th>
-              </tr>
-            </thead>
-            <tbody id="histPreviewBody" class="divide-y divide-slate-200">
-              <tr><td colspan="10" class="px-4 py-4 text-center text-slate-400">Upload a CSV file or click "Load Current DB into Editor" to view and edit historical rows.</td></tr>
-            </tbody>
-          </table>
+        <!-- Grid Mode Switcher -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+          <div class="flex items-center gap-2">
+            <button id="btnGridModeBaseline" onclick="switchImportGrid('baseline')" class="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white shadow-sm">
+              1. Member Baseline Grid (Summary)
+            </button>
+            <button id="btnGridModeMonthly" onclick="switchImportGrid('monthly')" class="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200">
+              2. Month-by-Month Excel Grid (2015-09 &rarr; 2026-12)
+            </button>
+          </div>
+          <span class="text-[11px] text-slate-500">Tip: You can <b>Paste (Ctrl+V)</b> rows copied from Excel / Google Sheets directly into the grid!</span>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <button onclick="addBlankHistoricalRow()" class="bg-white hover:bg-slate-100 text-slate-700 border font-semibold text-xs px-3 py-2 rounded-xl">
-            + Add Member Row
-          </button>
-          <button onclick="submitHistoricalImport()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow transition">
-            ✅ Save &amp; Import Historical Data
-          </button>
+        <!-- GRID A: MEMBER BASELINE EXCEL-LIKE SPREADSHEET -->
+        <div id="histBaselineGridPanel" class="space-y-3">
+          <div class="overflow-x-auto border border-slate-300 rounded-xl shadow-inner">
+            <table id="histBaselineTable" class="w-full text-xs text-left border-collapse">
+              <thead class="bg-slate-200 text-slate-700 uppercase font-bold">
+                <tr>
+                  <th class="px-2 py-2 border border-slate-300">#</th>
+                  <th class="px-2 py-2 border border-slate-300">Member Name</th>
+                  <th class="px-2 py-2 border border-slate-300">Email</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Hist. Savings (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">EMI Orig (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">EMI Outst. (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Monthly EMI (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">1% Loan Orig (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">1% Loan Outst. (₹)</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Open Pend. Sav</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Open Pen. / A.F.</th>
+                  <th class="px-2 py-2 border border-slate-300 text-center">Del</th>
+                </tr>
+              </thead>
+              <tbody id="histPreviewBody" onpaste="handleExcelPasteBaseline(event)" class="divide-y divide-slate-200 bg-white">
+                <tr><td colspan="12" class="px-4 py-4 text-center text-slate-400">Upload Excel/CSV, paste from Excel, or click "Load Current DB" / "+ Add Member Row".</td></tr>
+              </tbody>
+              <tfoot id="histBaselineFoot" class="bg-emerald-50 font-black text-slate-900 border-t-2 border-slate-300"></tfoot>
+            </table>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button onclick="addBlankHistoricalRow()" class="bg-white hover:bg-slate-100 text-slate-700 border font-semibold text-xs px-3 py-2 rounded-xl">
+              + Add Member Row
+            </button>
+            <button onclick="submitHistoricalImport()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow transition">
+              ✅ Save &amp; Import Member Baseline
+            </button>
+          </div>
+        </div>
+
+        <!-- GRID B: MONTH-BY-MONTH HISTORICAL LEDGER (SEP 2015 – DEC 2026) -->
+        <div id="histMonthlyGridPanel" class="hidden space-y-3">
+          <div class="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 flex flex-wrap items-end justify-between gap-3 text-xs">
+            <div class="flex flex-wrap items-end gap-2.5">
+              <div>
+                <label class="block font-semibold text-indigo-950 mb-1">From Month</label>
+                <input id="genFromMonth" type="month" value="2015-09" class="border rounded-lg px-2 py-1 bg-white font-semibold" />
+              </div>
+              <div>
+                <label class="block font-semibold text-indigo-950 mb-1">To Month</label>
+                <input id="genToMonth" type="month" value="2026-12" class="border rounded-lg px-2 py-1 bg-white font-semibold" />
+              </div>
+              <div>
+                <label class="block font-semibold text-indigo-950 mb-1">Default Savings (₹)</label>
+                <input id="genDefaultSav" type="number" value="1000" class="w-24 border rounded-lg px-2 py-1 bg-white font-semibold text-right" />
+              </div>
+              <button onclick="generateMonthlyHistoryMatrix()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3.5 py-1.5 rounded-lg shadow-sm transition">
+                ⚡ Generate Monthly Rows for All Members
+              </button>
+            </div>
+            <div class="flex flex-wrap items-end gap-2">
+              <select id="histMonthFilterYear" onchange="renderMonthlyGrid()" class="border rounded-lg px-2 py-1 bg-white font-semibold">
+                <option value="ALL">All Years</option>
+                <option value="2015">2015</option><option value="2016">2016</option><option value="2017">2017</option>
+                <option value="2018">2018</option><option value="2019">2019</option><option value="2020">2020</option>
+                <option value="2021">2021</option><option value="2022">2022</option><option value="2023">2023</option>
+                <option value="2024">2024</option><option value="2025">2025</option><option value="2026">2026</option>
+              </select>
+              <select id="histMonthFilterMember" onchange="renderMonthlyGrid()" class="border rounded-lg px-2 py-1 bg-white font-semibold">
+                <option value="ALL">All Members</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="overflow-x-auto max-h-96 overflow-y-auto border border-slate-300 rounded-xl shadow-inner">
+            <table class="w-full text-xs text-left border-collapse">
+              <thead class="bg-slate-200 text-slate-700 uppercase font-bold sticky top-0 z-10">
+                <tr>
+                  <th class="px-2 py-2 border border-slate-300">Cycle</th>
+                  <th class="px-2 py-2 border border-slate-300">Member</th>
+                  <th class="px-2 py-2 border border-slate-300 text-center">Present</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Savings Paid</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">EMI Prin Paid</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Interest Paid</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">Penalty Paid</th>
+                  <th class="px-2 py-2 border border-slate-300 text-right">A/F Paid</th>
+                  <th class="px-2 py-2 border border-slate-300 text-center">Del</th>
+                </tr>
+              </thead>
+              <tbody id="histMonthlyBody" class="divide-y divide-slate-200 bg-white">
+                <tr><td colspan="9" class="px-4 py-4 text-center text-slate-400">Upload an Excel workbook (Sheet: Monthly_Ledger_2015_2026) or click "⚡ Generate Monthly Rows" above.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-3">
+              <span id="histMonthlyStatsLabel" class="font-bold text-slate-700">0 rows loaded</span>
+              <label class="flex items-center gap-1.5 text-slate-600 cursor-pointer">
+                <input type="checkbox" id="histZeroSummarySav" checked class="w-4 h-4 accent-emerald-600 rounded" />
+                <span>Zero out <code>historical_savings</code> to avoid double-counting</span>
+              </label>
+            </div>
+            <button onclick="submitMonthlyHistoricalImport()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-5 py-2.5 rounded-xl shadow transition">
+              ✅ Import All Monthly History to Ledger
+            </button>
+          </div>
         </div>
       </div>
 
@@ -3244,6 +3802,103 @@ const HTML_UI = `<!DOCTYPE html>
               Enter denominations to tally
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: PRODUCT LAUNCH & FEATURE SIMULATOR -->
+    <section id="view-simulate" class="tab-view hidden space-y-6">
+      <div class="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-bold text-base text-indigo-950">🧪 Product Launch &amp; Feature Simulation Sandbox</h2>
+          <p class="text-indigo-800 mt-0.5">
+            Test every club workflow before going live: create dummy members with sample loans, simulate meeting dates before/after the 15th, trigger late fines, absence fines, EMI payments, loan repayments, and PhonePe/Razorpay verification.
+          </p>
+        </div>
+        <button onclick="openClearAllModal()" class="bg-red-600 hover:bg-red-700 text-white font-bold text-xs px-4 py-2 rounded-xl shadow transition shrink-0">
+          🗑️ Clear Simulation Data
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- 1. Create Dummy Members & Sample Loans -->
+        <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+          <div>
+            <h3 class="font-bold text-base text-slate-900">1. Create Dummy Members &amp; Sample Loans</h3>
+            <p class="text-xs text-slate-500">Quickly populate dummy members (<code>dummy1@pragati.sim</code>, etc.) to test collections, fines, and loans.</p>
+          </div>
+          <div class="grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-600 mb-1">Number of Dummy Members (1–20)</label>
+              <input id="simDummyCount" type="number" min="1" max="20" value="12" class="w-full border rounded-lg px-3 py-2 font-semibold" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-600 mb-1">Initial Historical Savings (₹)</label>
+              <input id="simDummySavings" type="number" min="0" value="10000" class="w-full border rounded-lg px-3 py-2 font-semibold" />
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer bg-slate-50 p-2.5 rounded-lg border">
+            <input type="checkbox" id="simDummyWithLoans" checked class="w-4 h-4 accent-indigo-600 rounded" />
+            <span>Also issue sample EMI &amp; 1% Flex loans to first 4 dummy members</span>
+          </label>
+          <button onclick="createDummyMembers()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow transition">
+            + Create Dummy Members &amp; Sync Cycle
+          </button>
+        </div>
+
+        <!-- 2. Evaluation Date & Meeting Cutoff Simulation -->
+        <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+          <div>
+            <h3 class="font-bold text-base text-slate-900">2. Simulate As-Of Date &amp; Meeting Cutoff</h3>
+            <p class="text-xs text-slate-500">Test how dues and late fines behave before vs. after the monthly meeting date (e.g. 15th).</p>
+          </div>
+          <div class="space-y-2 text-xs">
+            <label class="block font-semibold text-slate-600">Simulated As-Of Date</label>
+            <div class="flex flex-wrap items-center gap-2">
+              <input type="date" id="simAsOfDate" onchange="loadApp()" class="border border-indigo-300 rounded-lg px-3 py-2 text-sm bg-white font-semibold" />
+              <span id="simAsOfStatusBadge" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700">Evaluating</span>
+            </div>
+          </div>
+          <div class="flex flex-wrap gap-2 pt-1">
+            <button onclick="runSimulation('GENERATE_CYCLE')" class="bg-slate-100 hover:bg-slate-200 text-slate-800 border font-bold text-xs px-3.5 py-2 rounded-xl transition">
+              🔄 Sync Cycle Demands &amp; Fines
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Simulate All Club Features & Fines -->
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+        <div>
+          <h3 class="font-bold text-base text-slate-900">3. Simulate Fines, Collections, EMI, Loan Repayments &amp; Online Verification</h3>
+          <p class="text-xs text-slate-500">Run any scenario across your current or dummy members, then inspect the results in <b>Monthly Collection</b>, <b>Loans</b>, or <b>Import &amp; Tally</b>.</p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+          <button onclick="runSimulation('PAY_ON_TIME')" class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-left transition">
+            <div class="font-bold text-emerald-900 text-sm mb-1">✅ Paid On Time</div>
+            <div class="text-emerald-700">Simulates Savings + EMI + Interest paid on meeting day (zero fine).</div>
+          </button>
+
+          <button onclick="runSimulation('MARK_MISSED_AND_FINE')" class="p-3.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-left transition">
+            <div class="font-bold text-amber-900 text-sm mb-1">⏰ Missed &amp; Late Fines</div>
+            <div class="text-amber-800">Marks unpaid &amp; applies 10% savings + 5% EMI/loan fine if past due date.</div>
+          </button>
+
+          <button onclick="runSimulation('SIMULATE_ABSENCE')" class="p-3.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-left transition">
+            <div class="font-bold text-red-900 text-sm mb-1">🚫 Meeting Absence</div>
+            <div class="text-red-800">Marks sample members Absent &amp; applies ₹100 Absence Fine (A/F).</div>
+          </button>
+
+          <button onclick="openSimLoanRepayPrompt()" class="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-left transition">
+            <div class="font-bold text-indigo-900 text-sm mb-1">💳 Loan Repayment</div>
+            <div class="text-indigo-800">Simulates partial or full repayment on any active EMI / 1% Flex loan.</div>
+          </button>
+
+          <button onclick="runSimulation('SIMULATE_PAYMENT_REQUEST')" class="p-3.5 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-left transition">
+            <div class="font-bold text-purple-900 text-sm mb-1">📱 PhonePe / Ref ID</div>
+            <div class="text-purple-800">Submits a sample member PhonePe payment into Admin Verification Queue.</div>
+          </button>
         </div>
       </div>
     </section>
@@ -3377,6 +4032,10 @@ const HTML_UI = `<!DOCTYPE html>
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Ledger Calculation Start Month</label>
             <input id="cfgLedgerStartMonth" type="month" value="2027-01" class="w-full border rounded-lg px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Razorpay Key ID (Online Payments)</label>
+            <input id="cfgRazorpayKeyId" placeholder="rzp_live_... or rzp_test_..." class="w-full border rounded-lg px-3 py-2 font-mono text-xs" />
           </div>
         </div>
         <button onclick="saveSettings()" class="mt-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm px-6 py-2.5 rounded-xl shadow transition">
@@ -3886,6 +4545,72 @@ const HTML_UI = `<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- MODAL: Member Pay Online (Razorpay) / Submit Cash, PhonePe or UPI Reference ID -->
+  <div id="memberPayModal" class="fixed inset-0 bg-slate-900/75 hidden items-center justify-center z-50 p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+      <div class="flex justify-between items-start mb-3">
+        <div>
+          <h3 class="font-bold text-lg text-slate-900">Pay Monthly Dues / Submit Reference</h3>
+          <p class="text-xs text-slate-500">Cycle: <b id="memPayCycleLabel"></b></p>
+        </div>
+        <button onclick="closeMemberPayModal()" class="text-slate-400 hover:text-slate-600 text-lg">&times;</button>
+      </div>
+
+      <!-- Razorpay Online Checkout Box -->
+      <div id="razorpayActionBox" class="mb-4 p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/70 space-y-2 text-xs">
+        <div class="flex items-center justify-between">
+          <span class="font-bold text-indigo-950">⚡ Pay Online via Razorpay</span>
+          <span id="rzpStatusPill" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800">Gateway</span>
+        </div>
+        <p id="rzpHelperText" class="text-[11px] text-indigo-800">Pay instantly via UPI, Card, or NetBanking with Razorpay.</p>
+        <button id="btnPayRazorpay" onclick="payViaRazorpay()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 rounded-xl shadow transition">
+          Pay Online with Razorpay
+        </button>
+      </div>
+
+      <div class="relative my-3">
+        <div class="absolute inset-0 flex items-center"><div class="w-full border-t border-slate-200"></div></div>
+        <div class="relative flex justify-center text-[10px] uppercase"><span class="bg-white px-2 text-slate-400 font-semibold">Or Submit Cash / PhonePe / UPI Reference ID</span></div>
+      </div>
+
+      <div class="space-y-3 text-xs">
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="block font-semibold text-slate-600 mb-1">Payment Mode *</label>
+            <select id="memPayMode" class="w-full border rounded-lg px-2.5 py-2 bg-white font-semibold">
+              <option value="PHONEPE">PhonePe</option>
+              <option value="UPI">UPI / GPay / Paytm</option>
+              <option value="CASH">Cash Paid to Admin</option>
+              <option value="BANK_TRANSFER">Bank Transfer (NEFT/IMPS)</option>
+              <option value="RAZORPAY">Razorpay Payment ID</option>
+            </select>
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-600 mb-1">Amount Paid (₹) *</label>
+            <input id="memPayAmount" type="number" class="w-full border rounded-lg px-3 py-2 text-right font-bold text-emerald-800" />
+          </div>
+        </div>
+
+        <div>
+          <label class="block font-semibold text-slate-600 mb-1">Reference / Transaction / Receipt ID *</label>
+          <input id="memPayRefId" placeholder="e.g. T26122010359988 or Cash Receipt #12" class="w-full border rounded-lg px-3 py-2 font-mono" />
+        </div>
+
+        <div>
+          <label class="block font-semibold text-slate-600 mb-1">Notes (Optional)</label>
+          <input id="memPayNotes" placeholder="Any remarks for Admin verification" class="w-full border rounded-lg px-3 py-2" />
+        </div>
+      </div>
+
+      <div class="mt-5 flex justify-end gap-2 pt-3 border-t">
+        <button onclick="closeMemberPayModal()" class="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+        <button onclick="submitMemberPaymentRequest()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-lg text-sm shadow transition">
+          Submit for Admin Approval
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- JAVASCRIPT LOGIC -->
   <script>
     window.APP_CONFIG = {
@@ -3899,6 +4624,8 @@ const HTML_UI = `<!DOCTYPE html>
     let STATE = null;
     let selectedLedgerIds = new Set();
 
+    let GSI_INITIALIZED_CLIENT_ID = "";
+
     function initGoogleAuth() {
       const clientId = (window.APP_CONFIG && window.APP_CONFIG.google_client_id) ? window.APP_CONFIG.google_client_id.trim() : "";
       const wrapper = document.getElementById("googleBtnWrapper");
@@ -3911,19 +4638,24 @@ const HTML_UI = `<!DOCTYPE html>
       }
 
       if (unconfiguredNotice) unconfiguredNotice.classList.add("hidden");
+      if (GSI_INITIALIZED_CLIENT_ID === clientId && wrapper && wrapper.childElementCount > 0) {
+        return;
+      }
 
       let attempts = 0;
       function tryRender() {
         if (window.google && google.accounts && google.accounts.id) {
           try {
-            google.accounts.id.initialize({
-              client_id: clientId,
-              callback: handleGoogleCredentialResponse,
-              auto_select: false,
-              cancel_on_tap_outside: true
-            });
-            if (wrapper) {
-              wrapper.innerHTML = "";
+            if (GSI_INITIALIZED_CLIENT_ID !== clientId) {
+              google.accounts.id.initialize({
+                client_id: clientId,
+                callback: handleGoogleCredentialResponse,
+                auto_select: false,
+                cancel_on_tap_outside: true
+              });
+              GSI_INITIALIZED_CLIENT_ID = clientId;
+            }
+            if (wrapper && wrapper.childElementCount === 0) {
               google.accounts.id.renderButton(wrapper, {
                 theme: "outline",
                 size: "large",
@@ -3997,6 +4729,86 @@ const HTML_UI = `<!DOCTYPE html>
     const now = new Date();
     const todayStr = now.toISOString().split("T")[0];
     document.getElementById("cyclePicker").value = \`\${now.getFullYear()}-\${String(now.getMonth() + 1).padStart(2, "0")}\`;
+    const MONTH_NAMES_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let POPOVER_YEAR = now.getFullYear();
+
+    function updateCyclePickerLabel() {
+      const val = document.getElementById("cyclePicker").value || "";
+      const [y, m] = val.split("-").map(Number);
+      const lbl = document.getElementById("cyclePickerLabel");
+      if (lbl && y && m) {
+        lbl.innerText = \`\${MONTH_NAMES_SHORT[m - 1]} \${y}\`;
+        POPOVER_YEAR = y;
+      }
+    }
+
+    function shiftCycle(delta) {
+      const el = document.getElementById("cyclePicker");
+      const [y, m] = (el.value || "2027-01").split("-").map(Number);
+      const dt = new Date(y, m - 1 + delta, 1);
+      el.value = \`\${dt.getFullYear()}-\${String(dt.getMonth() + 1).padStart(2, "0")}\`;
+      updateCyclePickerLabel();
+      loadApp();
+    }
+
+    function renderCyclePopover() {
+      const curVal = document.getElementById("cyclePicker").value || "2027-01";
+      document.getElementById("cyclePopoverYear").innerText = POPOVER_YEAR;
+      document.getElementById("cyclePopoverMonths").innerHTML = MONTH_NAMES_SHORT.map((name, idx) => {
+        const ym = \`\${POPOVER_YEAR}-\${String(idx + 1).padStart(2, "0")}\`;
+        const isSelected = ym === curVal;
+        return \`<button type="button" onclick="selectCycleFromPopover(\${idx + 1})" class="py-1.5 rounded-lg font-bold transition \${isSelected ? 'bg-emerald-600 text-white shadow-sm' : 'bg-slate-50 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800'}">\${name}</button>\`;
+      }).join("");
+    }
+
+    function toggleCyclePopover() {
+      const pop = document.getElementById("cyclePopover");
+      if (!pop) return;
+      const isHidden = pop.classList.contains("hidden");
+      if (isHidden) {
+        const [y] = (document.getElementById("cyclePicker").value || "2027-01").split("-").map(Number);
+        POPOVER_YEAR = y || now.getFullYear();
+        renderCyclePopover();
+        pop.classList.remove("hidden");
+      } else {
+        pop.classList.add("hidden");
+      }
+    }
+
+    function changePopoverYear(delta) {
+      POPOVER_YEAR += delta;
+      renderCyclePopover();
+    }
+
+    function selectCycleFromPopover(monthNum) {
+      const el = document.getElementById("cyclePicker");
+      el.value = \`\${POPOVER_YEAR}-\${String(monthNum).padStart(2, "0")}\`;
+      updateCyclePickerLabel();
+      document.getElementById("cyclePopover").classList.add("hidden");
+      loadApp();
+    }
+
+    function jumpToStartOrCurrentCycle(mode) {
+      const el = document.getElementById("cyclePicker");
+      if (mode === "START" && STATE && STATE.settings && STATE.settings.ledger_start_month) {
+        el.value = STATE.settings.ledger_start_month;
+      } else {
+        el.value = \`\${now.getFullYear()}-\${String(now.getMonth() + 1).padStart(2, "0")}\`;
+      }
+      updateCyclePickerLabel();
+      document.getElementById("cyclePopover").classList.add("hidden");
+      loadApp();
+    }
+
+    document.addEventListener("click", (e) => {
+      const container = document.getElementById("cyclePickerContainer");
+      const pop = document.getElementById("cyclePopover");
+      if (container && pop && !container.contains(e.target)) {
+        pop.classList.add("hidden");
+      }
+    });
+
+    updateCyclePickerLabel();
     document.getElementById("loanStartDate").value = todayStr;
     document.getElementById("prepayDate").value = todayStr;
     document.getElementById("forecloseDate").value = todayStr;
@@ -4195,9 +5007,11 @@ const HTML_UI = `<!DOCTYPE html>
         const startMo = STATE.settings && STATE.settings.ledger_start_month;
         if (startMo && startMo > cycle) {
           cycleEl.value = startMo;
+          updateCyclePickerLabel();
           return loadApp();
         }
       }
+      updateCyclePickerLabel();
 
       document.getElementById("groupTitle").innerText = STATE.settings.group_name;
 
@@ -4343,6 +5157,40 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("memClubCash").innerText = "₹" + c.cashInHand.toLocaleString("en-IN");
       document.getElementById("memClubLoans").innerText = "₹" + c.activeLoansPrincipal.toLocaleString("en-IN");
       document.getElementById("memClubMembers").innerText = \`\${c.activeMembersCount} Members\`;
+
+      const rzpConfigured = Boolean(data.settings && data.settings.razorpay_key_id && data.settings.razorpay_key_id.trim());
+      const btnOnlinePay = document.getElementById("btnMemberPayOnline");
+      const offNotice = document.getElementById("memOfflineNotice");
+      const reqCard = document.getElementById("memPaymentRequestsCard");
+      if (rzpConfigured) {
+        if (btnOnlinePay) btnOnlinePay.classList.remove("hidden");
+        if (offNotice) offNotice.classList.add("hidden");
+        if (reqCard) reqCard.classList.remove("hidden");
+      } else {
+        if (btnOnlinePay) btnOnlinePay.classList.add("hidden");
+        if (offNotice) offNotice.classList.remove("hidden");
+        if (reqCard) reqCard.classList.add("hidden");
+      }
+
+      // My Submitted Payment Requests
+      const reqs = p.myPaymentRequests || [];
+      const reqBody = document.getElementById("memPaymentRequestsBody");
+      if (reqBody) {
+        reqBody.innerHTML = reqs.length === 0
+          ? \`<tr><td colspan="6" class="px-4 py-3 text-center text-slate-400">No payment submissions yet.</td></tr>\`
+          : reqs.map(pr => {
+            const badge = pr.status === "APPROVED" ? "bg-emerald-100 text-emerald-800"
+              : (pr.status === "REJECTED" ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800");
+            return \`<tr>
+              <td class="px-4 py-2 font-bold text-slate-900">\${pr.cycle_month}</td>
+              <td class="px-3 py-2 font-semibold">\${pr.payment_mode}</td>
+              <td class="px-3 py-2 font-mono text-slate-700">\${pr.reference_id || pr.razorpay_payment_id || '-'}</td>
+              <td class="px-3 py-2 text-right font-bold">₹\${Number(pr.amount || 0).toLocaleString("en-IN")}</td>
+              <td class="px-3 py-2 text-center"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold \${badge}">\${pr.status}</span></td>
+              <td class="px-4 py-2 text-slate-500">\${pr.review_notes || pr.notes || '-'}</td>
+            </tr>\`;
+          }).join("");
+      }
     }
 
     function toggleMemberDuesDetails() {
@@ -4434,6 +5282,35 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("cfgPin").value = s.admin_pin;
       const cfgStartEl = document.getElementById("cfgLedgerStartMonth");
       if (cfgStartEl) cfgStartEl.value = s.ledger_start_month || "2027-01";
+      const cfgRzpEl = document.getElementById("cfgRazorpayKeyId");
+      if (cfgRzpEl) cfgRzpEl.value = s.razorpay_key_id || "";
+
+      // Admin Payment Verification Queue
+      const payReqs = data.pendingPaymentRequests || [];
+      const payBanner = document.getElementById("pendingPaymentReqBanner");
+      if (payBanner) {
+        if (payReqs.length > 0) {
+          payBanner.classList.remove("hidden");
+          document.getElementById("pendingPayReqCount").innerText = payReqs.length;
+          document.getElementById("pendingPayReqList").innerHTML = payReqs.map(pr => \`<div class="bg-white p-3 rounded-xl border border-indigo-200 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="min-w-0">
+              <div class="font-bold text-slate-900">\${pr.member_name} &bull; <span class="text-emerald-800">₹\${Number(pr.amount || 0).toLocaleString("en-IN")}</span></div>
+              <div class="text-[11px] text-slate-600 font-mono">[\${pr.cycle_month}] \${pr.payment_mode} • Ref: <b>\${pr.reference_id || pr.razorpay_payment_id || 'Cash'}</b></div>
+              \${pr.notes ? \`<div class="text-[10px] text-slate-400 truncate">\${pr.notes}</div>\` : ''}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button onclick="reviewPaymentRequest(\${pr.id}, 'APPROVE')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] px-2.5 py-1 rounded-lg shadow-sm">
+                ✅ Verify &amp; Approve
+              </button>
+              <button onclick="reviewPaymentRequest(\${pr.id}, 'REJECT')" class="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold text-[11px] px-2 py-1 rounded-lg">
+                Reject
+              </button>
+            </div>
+          </div>\`).join("");
+        } else {
+          payBanner.classList.add("hidden");
+        }
+      }
       const histStartEl = document.getElementById("histStartMonth");
       if (histStartEl) histStartEl.value = s.ledger_start_month || "2027-01";
       const histOpenEl = document.getElementById("histOpeningCash");
@@ -5490,6 +6367,7 @@ const HTML_UI = `<!DOCTYPE html>
         opening_corpus_adjustment: Number(document.getElementById("cfgAdj").value),
         admin_pin: document.getElementById("cfgPin").value,
         ledger_start_month: document.getElementById("cfgLedgerStartMonth")?.value || "2027-01",
+        razorpay_key_id: document.getElementById("cfgRazorpayKeyId")?.value.trim() || "",
       });
       const newCid = document.getElementById("cfgGoogleClientId").value.trim();
       if (newCid) window.APP_CONFIG.google_client_id = newCid;
@@ -5501,16 +6379,171 @@ const HTML_UI = `<!DOCTYPE html>
     async function runSimulation(action) {
       const cycle = document.getElementById("cyclePicker").value;
       const asOf = document.getElementById("simAsOfDate")?.value || todayStr;
-      const label = action === "PAY_ON_TIME"
-        ? \`Simulate On-Time Payment for ALL authorized members in \${cycle}?\`
-        : (action === "MARK_MISSED_AND_FINE"
-          ? \`Simulate Missed Payment & apply fines for ALL authorized members in \${cycle} as of \${asOf}?\`
-          : \`Sync cycle \${cycle} demands & fines as of \${asOf}?\`);
-      if (!confirm(label)) return;
+      const labels = {
+        PAY_ON_TIME: \`Simulate On-Time Payment for ALL authorized members in \${cycle}?\`,
+        MARK_MISSED_AND_FINE: \`Simulate Missed Payment & apply fines for ALL authorized members in \${cycle} as of \${asOf}?\`,
+        SIMULATE_ABSENCE: \`Simulate Meeting Absence & ₹100 A/F for sample members in \${cycle}?\`,
+        SIMULATE_PAYMENT_REQUEST: \`Simulate a member PhonePe payment submission for \${cycle} into Admin Verification Queue?\`,
+        GENERATE_CYCLE: \`Sync cycle \${cycle} demands & fines as of \${asOf}?\`
+      };
+      if (!confirm(labels[action] || labels.GENERATE_CYCLE)) return;
 
       const res = await api("/api/admin/simulate", "POST", { action, cycle, as_of_date: asOf });
       if (res.error) return alert(res.error);
       alert(res.message);
+      loadApp();
+    }
+
+    async function createDummyMembers() {
+      const count = Number(document.getElementById("simDummyCount")?.value || 12);
+      const initSav = Number(document.getElementById("simDummySavings")?.value || 10000);
+      const withLoans = Boolean(document.getElementById("simDummyWithLoans")?.checked);
+      const cycle = document.getElementById("cyclePicker").value;
+      const asOf = document.getElementById("simAsOfDate")?.value || todayStr;
+
+      if (!confirm(\`Create/sync \${count} dummy members (with ₹\${initSav.toLocaleString("en-IN")} savings\${withLoans ? ' + sample EMI & 1% loans' : ''}) for simulation?\`)) return;
+
+      const res = await api("/api/admin/simulate", "POST", {
+        action: "CREATE_DUMMY_MEMBERS",
+        cycle,
+        as_of_date: asOf,
+        count,
+        initial_savings: initSav,
+        with_loans: withLoans
+      });
+      if (res.error) return alert(res.error);
+      alert(res.message);
+      loadApp();
+    }
+
+    async function reviewPaymentRequest(reqId, action) {
+      let notes = "";
+      if (action === "REJECT") {
+        notes = prompt("Enter reason for rejecting this payment reference:");
+        if (notes === null) return;
+      } else {
+        if (!confirm("Verify and Approve this payment into the member's monthly ledger?")) return;
+        notes = "Verified & Approved by Admin";
+      }
+      const res = await api("/api/admin/payment-requests/review", "POST", {
+        request_id: reqId,
+        action,
+        review_notes: notes
+      });
+      if (res.error) return alert(res.error);
+      alert(action === "APPROVE" ? "Payment verified, approved, and credited to ledger!" : "Payment request rejected.");
+      loadApp();
+    }
+
+    function openMemberPayModal() {
+      if (!STATE || !STATE.myProfile) return;
+      const d = STATE.myProfile.currentCycleDemand;
+      const cycle = STATE.cycle;
+      document.getElementById("memPayCycleLabel").innerText = cycle;
+
+      let netDue = 0;
+      if (d) {
+        netDue = Math.max(0, (d.saving_due || 0) - (d.saving_paid || 0))
+          + Math.max(0, (d.loan_principal_due || 0) - (d.loan_principal_paid || 0))
+          + Math.max(0, (d.loan_interest_due || 0) - (d.loan_interest_paid || 0))
+          + Math.max(0, (d.late_penalty_due || 0) - (d.late_penalty_paid || 0))
+          + Math.max(0, (d.absence_fine_due || 0) - (d.absence_fine_paid || 0));
+      }
+      document.getElementById("memPayAmount").value = netDue || (STATE.settings?.monthly_saving_amount || 1000);
+      document.getElementById("memPayRefId").value = "";
+      document.getElementById("memPayNotes").value = "";
+
+      const rzpKey = (STATE.settings && STATE.settings.razorpay_key_id) ? STATE.settings.razorpay_key_id.trim() : "";
+      const btnRzp = document.getElementById("btnPayRazorpay");
+      const rzpPill = document.getElementById("rzpStatusPill");
+      const rzpHelp = document.getElementById("rzpHelperText");
+      if (rzpKey) {
+        rzpPill.innerText = "Live Ready";
+        rzpPill.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800";
+        rzpHelp.innerText = "Pay instantly via UPI, PhonePe, Card, or NetBanking using Razorpay Checkout.";
+        btnRzp.disabled = false;
+        btnRzp.classList.remove("opacity-50", "cursor-not-allowed");
+      } else {
+        rzpPill.innerText = "Coming Soon";
+        rzpPill.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800";
+        rzpHelp.innerText = "Razorpay Gateway is awaiting Admin Key setup. Pay via PhonePe / UPI / Cash and submit your Reference ID below.";
+        btnRzp.disabled = false;
+      }
+
+      const m = document.getElementById("memberPayModal");
+      m.classList.remove("hidden");
+      m.classList.add("flex");
+    }
+
+    function closeMemberPayModal() {
+      const m = document.getElementById("memberPayModal");
+      m.classList.add("hidden");
+      m.classList.remove("flex");
+    }
+
+    async function payViaRazorpay() {
+      const amt = Number(document.getElementById("memPayAmount").value || 0);
+      if (amt <= 0) return alert("Enter a valid payment amount.");
+
+      const orderRes = await api("/api/member/razorpay-order", "POST", { amount: amt });
+      if (orderRes.error) {
+        return alert(orderRes.error);
+      }
+
+      if (!window.Razorpay) {
+        return alert("Razorpay checkout script is still loading. Please try again in a second or submit Reference ID manually.");
+      }
+
+      const options = {
+        key: orderRes.key_id,
+        amount: orderRes.amount,
+        currency: "INR",
+        name: STATE.settings?.group_name || "Pragati Ledger",
+        description: \`Monthly Dues for \${STATE.cycle}\`,
+        order_id: orderRes.order_id,
+        prefill: {
+          name: STATE.myProfile?.member?.name || "",
+          email: STATE.myProfile?.member?.email || "",
+          contact: STATE.myProfile?.member?.phone || ""
+        },
+        handler: async function (response) {
+          await api("/api/member/payment-request", "POST", {
+            cycle_month: STATE.cycle,
+            payment_mode: "RAZORPAY",
+            reference_id: response.razorpay_payment_id,
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_payment_id: response.razorpay_payment_id,
+            amount: amt,
+            notes: "Paid Online via Razorpay Checkout"
+          });
+          closeMemberPayModal();
+          alert("Razorpay Payment Successful! Submitted for Admin verification.");
+          loadApp();
+        }
+      };
+      const rzp = new window.Razorpay(options);
+      rzp.open();
+    }
+
+    async function submitMemberPaymentRequest() {
+      const mode = document.getElementById("memPayMode").value;
+      const amt = Number(document.getElementById("memPayAmount").value || 0);
+      const refId = document.getElementById("memPayRefId").value.trim();
+      const notes = document.getElementById("memPayNotes").value.trim();
+
+      if (amt <= 0) return alert("Please enter a valid payment amount.");
+      if (mode !== "CASH" && !refId) return alert("Please enter the PhonePe / UPI / Bank / Razorpay Reference ID.");
+
+      const res = await api("/api/member/payment-request", "POST", {
+        cycle_month: STATE.cycle,
+        payment_mode: mode,
+        reference_id: refId,
+        amount: amt,
+        notes
+      });
+      if (res.error) return alert(res.error);
+      closeMemberPayModal();
+      alert("Payment Reference submitted! Once the Admin verifies and approves it, your ledger will update automatically.");
       loadApp();
     }
 
@@ -5614,57 +6647,387 @@ const HTML_UI = `<!DOCTYPE html>
       });
     }
 
+    let HIST_MONTHLY_ROWS = [];
+
+    function switchImportGrid(mode) {
+      const pBase = document.getElementById("histBaselineGridPanel");
+      const pMonth = document.getElementById("histMonthlyGridPanel");
+      const bBase = document.getElementById("btnGridModeBaseline");
+      const bMonth = document.getElementById("btnGridModeMonthly");
+      if (mode === "monthly") {
+        pBase.classList.add("hidden");
+        pMonth.classList.remove("hidden");
+        bMonth.className = "px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white shadow-sm";
+        bBase.className = "px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200";
+        populateMonthlyMemberFilter();
+        renderMonthlyGrid();
+      } else {
+        pMonth.classList.add("hidden");
+        pBase.classList.remove("hidden");
+        bBase.className = "px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white shadow-sm";
+        bMonth.className = "px-3.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200";
+      }
+    }
+
+    function downloadHistoricalExcelWorkbook() {
+      if (!window.XLSX) {
+        return alert("Excel library is still loading. Please try again in a second or use CSV Download.");
+      }
+      const members = (STATE && STATE.members && STATE.members.length > 0)
+        ? STATE.members
+        : [
+            "Devaraj", "Lokesh", "Mahesh N", "Ramakrishna",
+            "Satish", "Nitish", "Santhosha", "Shivakumar",
+            "Shivaraju", "Somegowda", "Sunilkumar", "Vinod Kumar"
+          ].map(n => ({ name: n, email: n.toLowerCase().replace(/[^a-z0-9]/g, "") + "@gmail.com", phone: "", historical_savings: 0 }));
+
+      const summaryRows = members.map(m => {
+        const emi = (STATE && STATE.loans || []).find(l => l.member_id === m.id && l.loan_type === "EMI");
+        const flex = (STATE && STATE.loans || []).find(l => l.member_id === m.id && l.loan_type === "FLEX");
+        return {
+          member_name: m.name,
+          email: m.email || "",
+          phone: m.phone || "",
+          historical_savings: Number(m.historical_savings || 0),
+          emi_loan_original: emi ? emi.principal_amount : 0,
+          emi_loan_outstanding: emi ? emi.outstanding_principal : 0,
+          emi_monthly_installment: emi ? emi.emi_amount : 0,
+          emi_rate_pa: emi ? emi.interest_rate : 10,
+          emi_tenure_months: emi ? emi.tenure_months : 12,
+          emi_start_date: emi ? emi.start_date : "2015-09-15",
+          flex_loan_original: flex ? flex.principal_amount : 0,
+          flex_loan_outstanding: flex ? flex.outstanding_principal : 0,
+          flex_rate_pm: flex ? flex.interest_rate : 1,
+          flex_start_date: flex ? flex.start_date : "2020-01-15",
+          opening_pending_savings: 0,
+          opening_pending_penalty: 0,
+          opening_absence_fine: 0,
+          notes: "Baseline up to Dec 2026"
+        };
+      });
+
+      const monthlySampleRows = [
+        {
+          cycle_month: "2015-09",
+          member_name: members[0].name,
+          email: members[0].email,
+          attended: 1,
+          saving_paid: 1000,
+          loan_principal_paid: 2500,
+          loan_interest_paid: 250,
+          late_penalty_paid: 0,
+          absence_fine_paid: 0,
+          notes: "Sep 2015 start: Rs 30,000 EMI Loan era (No Monthly 1% Loan)"
+        },
+        {
+          cycle_month: "2020-01",
+          member_name: members[0].name,
+          email: members[0].email,
+          attended: 1,
+          saving_paid: 1000,
+          loan_principal_paid: 0,
+          loan_interest_paid: 500,
+          late_penalty_paid: 0,
+          absence_fine_paid: 0,
+          notes: "2020: 1% Monthly Loan introduced"
+        }
+      ];
+
+      const wb = XLSX.utils.book_new();
+      const ws1 = XLSX.utils.json_to_sheet(summaryRows);
+      const ws2 = XLSX.utils.json_to_sheet(monthlySampleRows);
+      XLSX.utils.book_append_sheet(wb, ws1, "Member_Summary");
+      XLSX.utils.book_append_sheet(wb, ws2, "Monthly_Ledger_2015_2026");
+      XLSX.writeFile(wb, "Pragati_Historical_2015_2026.xlsx");
+    }
+
+    function normalizeBaselineRows(parsed) {
+      return parsed.map(r => ({
+        member_name: r.member_name || "",
+        email: r.email || "",
+        phone: r.phone || "",
+        historical_savings: Number(r.historical_savings || 0),
+        emi_loan_original: Number(r.emi_loan_original || 0),
+        emi_loan_outstanding: Number(r.emi_loan_outstanding || 0),
+        emi_monthly_installment: Number(r.emi_monthly_installment || 0),
+        emi_rate_pa: Number(r.emi_rate_pa || 10),
+        emi_tenure_months: Number(r.emi_tenure_months || 12),
+        emi_start_date: r.emi_start_date || "2015-09-15",
+        flex_loan_original: Number(r.flex_loan_original || 0),
+        flex_loan_outstanding: Number(r.flex_loan_outstanding || 0),
+        flex_rate_pm: Number(r.flex_rate_pm || 1),
+        flex_start_date: r.flex_start_date || "2020-01-15",
+        opening_pending_savings: Number(r.opening_pending_savings || 0),
+        opening_pending_penalty: Number(r.opening_pending_penalty || 0),
+        opening_absence_fine: Number(r.opening_absence_fine || 0),
+        notes: r.notes || ""
+      }));
+    }
+
     function handleHistoricalCsvFile(input) {
       const file = input.files && input.files[0];
       if (!file) return;
+      const isExcel = /\\.(xlsx|xls)$/i.test(file.name);
       const reader = new FileReader();
-      reader.onload = (e) => {
-        const parsed = parseCsvText(e.target.result);
-        if (parsed.length === 0) return alert("CSV file has no data rows.");
-        HIST_ROWS = parsed.map(r => ({
-          member_name: r.member_name || "",
-          email: r.email || "",
-          phone: r.phone || "",
-          historical_savings: Number(r.historical_savings || 0),
-          emi_loan_original: Number(r.emi_loan_original || 0),
-          emi_loan_outstanding: Number(r.emi_loan_outstanding || 0),
-          emi_monthly_installment: Number(r.emi_monthly_installment || 0),
-          emi_rate_pa: Number(r.emi_rate_pa || 10),
-          emi_tenure_months: Number(r.emi_tenure_months || 12),
-          emi_start_date: r.emi_start_date || "2026-12-15",
-          flex_loan_original: Number(r.flex_loan_original || 0),
-          flex_loan_outstanding: Number(r.flex_loan_outstanding || 0),
-          flex_rate_pm: Number(r.flex_rate_pm || 1),
-          flex_start_date: r.flex_start_date || "2026-12-15",
-          opening_pending_savings: Number(r.opening_pending_savings || 0),
-          opening_pending_penalty: Number(r.opening_pending_penalty || 0),
-          opening_absence_fine: Number(r.opening_absence_fine || 0),
-          notes: r.notes || ""
-        }));
+
+      if (isExcel) {
+        if (!window.XLSX) return alert("Excel parser is still loading. Please try again in a second.");
+        reader.onload = (e) => {
+          const wb = XLSX.read(new Uint8Array(e.target.result), { type: "array" });
+          let loadedAny = false;
+
+          const sumSheetName = wb.SheetNames.find(n => n.toLowerCase().includes("summary")) || wb.SheetNames[0];
+          if (sumSheetName) {
+            const sumRows = XLSX.utils.sheet_to_json(wb.Sheets[sumSheetName], { defval: "" });
+            if (sumRows.length > 0 && sumRows[0].member_name !== undefined && sumRows[0].cycle_month === undefined) {
+              HIST_ROWS = normalizeBaselineRows(sumRows);
+              renderHistoricalPreview();
+              loadedAny = true;
+            }
+          }
+
+          const monSheetName = wb.SheetNames.find(n => n.toLowerCase().includes("monthly")) || (wb.SheetNames.length > 1 ? wb.SheetNames[1] : null);
+          if (monSheetName) {
+            const monRows = XLSX.utils.sheet_to_json(wb.Sheets[monSheetName], { defval: "" });
+            if (monRows.length > 0 && monRows[0].cycle_month !== undefined) {
+              HIST_MONTHLY_ROWS = monRows.map(r => ({
+                cycle_month: String(r.cycle_month || "").trim(),
+                member_name: String(r.member_name || "").trim(),
+                email: String(r.email || "").trim(),
+                attended: r.attended !== "" ? Number(r.attended) : 1,
+                saving_paid: Number(r.saving_paid || 0),
+                loan_principal_paid: Number(r.loan_principal_paid || 0),
+                loan_interest_paid: Number(r.loan_interest_paid || 0),
+                late_penalty_paid: Number(r.late_penalty_paid || 0),
+                absence_fine_paid: Number(r.absence_fine_paid || 0),
+              }));
+              populateMonthlyMemberFilter();
+              renderMonthlyGrid();
+              if (!loadedAny) switchImportGrid("monthly");
+              loadedAny = true;
+            }
+          }
+          if (!loadedAny) alert("Could not find valid Member_Summary or Monthly_Ledger columns in Excel file.");
+        };
+        reader.readAsArrayBuffer(file);
+      } else {
+        reader.onload = (e) => {
+          const parsed = parseCsvText(e.target.result);
+          if (parsed.length === 0) return alert("CSV file has no data rows.");
+          if (parsed[0].cycle_month !== undefined) {
+            HIST_MONTHLY_ROWS = parsed.map(r => ({
+              cycle_month: r.cycle_month || "",
+              member_name: r.member_name || "",
+              email: r.email || "",
+              attended: r.attended !== "" ? Number(r.attended) : 1,
+              saving_paid: Number(r.saving_paid || 0),
+              loan_principal_paid: Number(r.loan_principal_paid || 0),
+              loan_interest_paid: Number(r.loan_interest_paid || 0),
+              late_penalty_paid: Number(r.late_penalty_paid || 0),
+              absence_fine_paid: Number(r.absence_fine_paid || 0),
+            }));
+            switchImportGrid("monthly");
+          } else {
+            HIST_ROWS = normalizeBaselineRows(parsed);
+            renderHistoricalPreview();
+          }
+        };
+        reader.readAsText(file);
+      }
+    }
+
+    function handleExcelPasteBaseline(e) {
+      const text = (e.clipboardData || window.clipboardData)?.getData("text");
+      if (!text || (!text.includes("\\t") && !text.includes("\\n"))) return;
+      const lines = text.replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split("\\n").filter(l => l.trim());
+      if (lines.length === 0) return;
+      const firstCols = lines[0].split("\\t");
+      if (firstCols.length < 3) return;
+      e.preventDefault();
+
+      const pastedRows = lines.map(line => {
+        const c = line.split("\\t").map(x => x.trim());
+        if (c[0].toLowerCase().includes("member_name") || c[0].toLowerCase() === "name") return null;
+        return {
+          member_name: c[0] || "",
+          email: c[1] || "",
+          phone: "",
+          historical_savings: Number(c[2] || 0),
+          emi_loan_original: Number(c[3] || 0),
+          emi_loan_outstanding: Number(c[4] || 0),
+          emi_monthly_installment: Number(c[5] || 0),
+          emi_rate_pa: 10,
+          emi_tenure_months: 12,
+          emi_start_date: "2015-09-15",
+          flex_loan_original: Number(c[6] || 0),
+          flex_loan_outstanding: Number(c[7] || 0),
+          flex_rate_pm: 1,
+          flex_start_date: "2020-01-15",
+          opening_pending_savings: Number(c[8] || 0),
+          opening_pending_penalty: Number(c[9] || 0),
+          opening_absence_fine: 0,
+          notes: "Pasted from Excel"
+        };
+      }).filter(Boolean);
+
+      if (pastedRows.length > 0) {
+        HIST_ROWS = pastedRows;
         renderHistoricalPreview();
-      };
-      reader.readAsText(file);
+      }
     }
 
     function renderHistoricalPreview() {
       const tbody = document.getElementById("histPreviewBody");
+      const tfoot = document.getElementById("histBaselineFoot");
       if (!tbody) return;
       if (HIST_ROWS.length === 0) {
-        tbody.innerHTML = \`<tr><td colspan="10" class="px-4 py-4 text-center text-slate-400">No rows loaded. Upload a CSV or click "Load Current DB into Editor".</td></tr>\`;
+        tbody.innerHTML = \`<tr><td colspan="12" class="px-4 py-4 text-center text-slate-400">Upload Excel/CSV, paste from Excel, or click "Load Current DB" / "+ Add Member Row".</td></tr>\`;
+        if (tfoot) tfoot.innerHTML = "";
         return;
       }
-      tbody.innerHTML = HIST_ROWS.map((r, i) => \`<tr>
-        <td class="px-2 py-1.5"><input value="\${(r.member_name || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'member_name', this.value)" class="w-28 border rounded px-1.5 py-1" /></td>
-        <td class="px-2 py-1.5"><input value="\${(r.email || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'email', this.value)" class="w-36 border rounded px-1.5 py-1 font-mono" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.historical_savings}" onchange="updateHistCell(\${i}, 'historical_savings', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_loan_original}" onchange="updateHistCell(\${i}, 'emi_loan_original', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_loan_outstanding}" onchange="updateHistCell(\${i}, 'emi_loan_outstanding', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right font-bold" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_monthly_installment}" onchange="updateHistCell(\${i}, 'emi_monthly_installment', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.flex_loan_outstanding}" onchange="updateHistCell(\${i}, 'flex_loan_outstanding', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right font-bold" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.opening_pending_savings}" onchange="updateHistCell(\${i}, 'opening_pending_savings', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
-        <td class="px-2 py-1.5"><input type="number" value="\${r.opening_pending_penalty}" onchange="updateHistCell(\${i}, 'opening_pending_penalty', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
-        <td class="px-2 py-1.5 text-center"><button onclick="removeHistoricalRow(\${i})" class="text-red-600 hover:underline font-bold">&times;</button></td>
+
+      let sumSav = 0, sumEmiOrig = 0, sumEmiOut = 0, sumEmiMo = 0, sumFlexOrig = 0, sumFlexOut = 0, sumOpenSav = 0, sumOpenPen = 0;
+
+      tbody.innerHTML = HIST_ROWS.map((r, i) => {
+        sumSav += Number(r.historical_savings || 0);
+        sumEmiOrig += Number(r.emi_loan_original || 0);
+        sumEmiOut += Number(r.emi_loan_outstanding || 0);
+        sumEmiMo += Number(r.emi_monthly_installment || 0);
+        sumFlexOrig += Number(r.flex_loan_original || 0);
+        sumFlexOut += Number(r.flex_loan_outstanding || 0);
+        sumOpenSav += Number(r.opening_pending_savings || 0);
+        sumOpenPen += Number(r.opening_pending_penalty || 0);
+
+        return \`<tr class="hover:bg-slate-50">
+          <td class="px-2 py-1 border border-slate-200 text-slate-400 font-mono text-center">\${i + 1}</td>
+          <td class="p-0.5 border border-slate-200"><input value="\${(r.member_name || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'member_name', this.value)" class="w-28 px-1.5 py-1 focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input value="\${(r.email || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'email', this.value)" class="w-36 px-1.5 py-1 font-mono focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.historical_savings}" onchange="updateHistCell(\${i}, 'historical_savings', Number(this.value)); renderHistoricalPreview()" class="w-24 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.emi_loan_original}" onchange="updateHistCell(\${i}, 'emi_loan_original', Number(this.value)); renderHistoricalPreview()" class="w-24 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.emi_loan_outstanding}" onchange="updateHistCell(\${i}, 'emi_loan_outstanding', Number(this.value)); renderHistoricalPreview()" class="w-24 px-1.5 py-1 text-right font-bold text-amber-800 focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.emi_monthly_installment}" onchange="updateHistCell(\${i}, 'emi_monthly_installment', Number(this.value)); renderHistoricalPreview()" class="w-20 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.flex_loan_original || 0}" onchange="updateHistCell(\${i}, 'flex_loan_original', Number(this.value)); renderHistoricalPreview()" class="w-24 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.flex_loan_outstanding}" onchange="updateHistCell(\${i}, 'flex_loan_outstanding', Number(this.value)); renderHistoricalPreview()" class="w-24 px-1.5 py-1 text-right font-bold text-purple-800 focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.opening_pending_savings}" onchange="updateHistCell(\${i}, 'opening_pending_savings', Number(this.value)); renderHistoricalPreview()" class="w-20 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.opening_pending_penalty}" onchange="updateHistCell(\${i}, 'opening_pending_penalty', Number(this.value)); renderHistoricalPreview()" class="w-20 px-1.5 py-1 text-right focus:bg-indigo-50 outline-none" /></td>
+          <td class="px-2 py-1 border border-slate-200 text-center"><button onclick="removeHistoricalRow(\${i})" class="text-red-600 hover:underline font-bold">&times;</button></td>
+        </tr>\`;
+      }).join("");
+
+      if (tfoot) {
+        tfoot.innerHTML = \`<tr>
+          <td colspan="3" class="px-2 py-2 border border-slate-300 text-right uppercase">Totals (\${HIST_ROWS.length} Members):</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumSav.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumEmiOrig.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right text-amber-800">₹\${sumEmiOut.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumEmiMo.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumFlexOrig.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right text-purple-800">₹\${sumFlexOut.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumOpenSav.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300 text-right">₹\${sumOpenPen.toLocaleString("en-IN")}</td>
+          <td class="px-2 py-2 border border-slate-300"></td>
+        </tr>\`;
+      }
+    }
+
+    function populateMonthlyMemberFilter() {
+      const sel = document.getElementById("histMonthFilterMember");
+      if (!sel) return;
+      const names = [...new Set(HIST_MONTHLY_ROWS.map(r => r.member_name).filter(Boolean))].sort();
+      sel.innerHTML = '<option value="ALL">All Members</option>' + names.map(n => \`<option value="\${n}">\${n}</option>\`).join("");
+    }
+
+    function generateMonthlyHistoryMatrix() {
+      const fromStr = document.getElementById("genFromMonth").value || "2015-09";
+      const toStr = document.getElementById("genToMonth").value || "2026-12";
+      const defSav = Number(document.getElementById("genDefaultSav").value || 1000);
+
+      const members = (HIST_ROWS.length > 0 ? HIST_ROWS : (STATE && STATE.members ? STATE.members.map(m => ({ member_name: m.name, email: m.email })) : []));
+      if (members.length === 0) {
+        return alert("Please add/load members first (e.g. in Member Baseline Grid or Members tab).");
+      }
+
+      const [fy, fm] = fromStr.split("-").map(Number);
+      const [ty, tm] = toStr.split("-").map(Number);
+      const cycles = [];
+      let cy = fy, cm = fm;
+      while (cy < ty || (cy === ty && cm <= tm)) {
+        cycles.push(\`\${cy}-\${String(cm).padStart(2, "0")}\`);
+        cm++;
+        if (cm > 12) { cm = 1; cy++; }
+      }
+
+      if (cycles.length > 200) return alert("Range too large (max 200 months).");
+      HIST_MONTHLY_ROWS = [];
+      for (const c of cycles) {
+        for (const m of members) {
+          HIST_MONTHLY_ROWS.push({
+            cycle_month: c,
+            member_name: m.member_name,
+            email: m.email || "",
+            attended: 1,
+            saving_paid: defSav,
+            loan_principal_paid: 0,
+            loan_interest_paid: 0,
+            late_penalty_paid: 0,
+            absence_fine_paid: 0
+          });
+        }
+      }
+      populateMonthlyMemberFilter();
+      renderMonthlyGrid();
+      alert(\`Generated \${HIST_MONTHLY_ROWS.length} monthly rows (\${cycles.length} months × \${members.length} members). Filter by Year or Member to edit specific EMI/1% Loan entries!\`);
+    }
+
+    function renderMonthlyGrid() {
+      const tbody = document.getElementById("histMonthlyBody");
+      const statsLbl = document.getElementById("histMonthlyStatsLabel");
+      if (!tbody) return;
+      const yr = document.getElementById("histMonthFilterYear")?.value || "ALL";
+      const mem = document.getElementById("histMonthFilterMember")?.value || "ALL";
+
+      const filtered = [];
+      HIST_MONTHLY_ROWS.forEach((r, idx) => {
+        if (yr !== "ALL" && !r.cycle_month.startsWith(yr)) return;
+        if (mem !== "ALL" && r.member_name !== mem) return;
+        filtered.push({ r, idx });
+      });
+
+      if (statsLbl) statsLbl.innerText = \`Showing \${Math.min(filtered.length, 300)} of \${filtered.length} filtered rows (\${HIST_MONTHLY_ROWS.length} total)\`;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = \`<tr><td colspan="9" class="px-4 py-4 text-center text-slate-400">No monthly rows match filter. Click "⚡ Generate Monthly Rows" or upload an Excel file.</td></tr>\`;
+        return;
+      }
+
+      tbody.innerHTML = filtered.slice(0, 300).map(({ r, idx }) => \`<tr class="hover:bg-slate-50">
+        <td class="px-2 py-1 border border-slate-200 font-mono font-bold">\${r.cycle_month}</td>
+        <td class="px-2 py-1 border border-slate-200 font-semibold">\${r.member_name}</td>
+        <td class="px-2 py-1 border border-slate-200 text-center">
+          <input type="checkbox" \${r.attended ? 'checked' : ''} onchange="HIST_MONTHLY_ROWS[\${idx}].attended = this.checked ? 1 : 0" class="w-3.5 h-3.5 accent-emerald-600" />
+        </td>
+        <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.saving_paid}" onchange="HIST_MONTHLY_ROWS[\${idx}].saving_paid = Number(this.value)" class="w-20 px-1 py-0.5 text-right outline-none focus:bg-indigo-50" /></td>
+        <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.loan_principal_paid}" onchange="HIST_MONTHLY_ROWS[\${idx}].loan_principal_paid = Number(this.value)" class="w-20 px-1 py-0.5 text-right outline-none focus:bg-indigo-50" /></td>
+        <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.loan_interest_paid}" onchange="HIST_MONTHLY_ROWS[\${idx}].loan_interest_paid = Number(this.value)" class="w-20 px-1 py-0.5 text-right outline-none focus:bg-indigo-50" /></td>
+        <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.late_penalty_paid}" onchange="HIST_MONTHLY_ROWS[\${idx}].late_penalty_paid = Number(this.value)" class="w-16 px-1 py-0.5 text-right outline-none focus:bg-indigo-50" /></td>
+        <td class="p-0.5 border border-slate-200"><input type="number" value="\${r.absence_fine_paid}" onchange="HIST_MONTHLY_ROWS[\${idx}].absence_fine_paid = Number(this.value)" class="w-16 px-1 py-0.5 text-right outline-none focus:bg-indigo-50" /></td>
+        <td class="px-2 py-1 border border-slate-200 text-center"><button onclick="HIST_MONTHLY_ROWS.splice(\${idx}, 1); renderMonthlyGrid();" class="text-red-600 font-bold">&times;</button></td>
       </tr>\`).join("");
+    }
+
+    async function submitMonthlyHistoricalImport() {
+      if (HIST_MONTHLY_ROWS.length === 0) return alert("No monthly history rows to import.");
+      const zeroHistSav = Boolean(document.getElementById("histZeroSummarySav")?.checked);
+      if (!confirm(\`Import \${HIST_MONTHLY_ROWS.length} monthly ledger rows into database?\\n(This will update historical months prior to your Ledger Start Month.)\`)) return;
+
+      const res = await api("/api/historical/import-monthly", "POST", {
+        rows: HIST_MONTHLY_ROWS,
+        clear_pre_start_ledger: true,
+        zero_historical_savings: zeroHistSav
+      });
+      if (res.error) return alert(res.error);
+      alert(\`Monthly History Imported! \${res.rows_imported} rows across \${res.members_count} members.\`);
+      loadApp();
     }
 
     function updateHistCell(idx, key, val) {
@@ -5703,6 +7066,7 @@ const HTML_UI = `<!DOCTYPE html>
       if (res.error) return alert(res.error);
       alert(\`Historical Import Successful! Members: \${res.members_imported}, Active Loans: \${res.loans_imported}, Start Month: \${res.ledger_start_month}\`);
       document.getElementById("cyclePicker").value = res.ledger_start_month;
+      updateCyclePickerLabel();
       loadApp();
     }
 
