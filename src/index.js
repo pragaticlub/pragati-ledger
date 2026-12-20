@@ -218,7 +218,8 @@ export default {
               admin_pin = ?,
               admin_email = ?,
               google_client_id = ?,
-              exit_profit_share_mode = ?
+              exit_profit_share_mode = ?,
+              ledger_start_month = ?
             WHERE id = 1
           `).bind(
             body.group_name || "Pragati Ledger",
@@ -230,7 +231,8 @@ export default {
             body.admin_pin || settings.admin_pin,
             (body.admin_email || "").toLowerCase().trim(),
             body.google_client_id || "",
-            body.exit_profit_share_mode || "EQUAL"
+            body.exit_profit_share_mode || "EQUAL",
+            body.ledger_start_month || settings.ledger_start_month || "2027-01"
           ).run();
 
           await logAudit(env.DB, auth, "SETTINGS_UPDATED", "SETTINGS", 1, {
@@ -243,6 +245,8 @@ export default {
 
           return jsonResponse({ success: true });
         }
+
+
 
         // Configure Future Monthly Meeting Day (Admin Only - Strictly Future Cycles)
         if (path === "/api/settings/meeting-day" && request.method === "POST") {
@@ -298,6 +302,19 @@ export default {
           if (action === "PAY_ON_TIME") {
             let count = 0;
             for (const r of rows.results) {
+              const principalDelta = Number(r.loan_principal_due || 0) - Number(r.loan_principal_paid || 0);
+              if (principalDelta > 0) {
+                const activeLoan = await env.DB.prepare(
+                  "SELECT * FROM loans WHERE member_id = ? AND status = 'ACTIVE' AND loan_type = 'EMI' ORDER BY id ASC LIMIT 1"
+                ).bind(r.member_id).first();
+                if (activeLoan) {
+                  const newOut = Math.max(0, activeLoan.outstanding_principal - principalDelta);
+                  await env.DB.prepare(
+                    "UPDATE loans SET outstanding_principal = ?, status = ? WHERE id = ?"
+                  ).bind(newOut, newOut === 0 ? "CLOSED" : "ACTIVE", activeLoan.id).run();
+                }
+              }
+
               await env.DB.prepare(`
                 UPDATE monthly_ledger
                 SET attended = 1,
@@ -316,7 +333,33 @@ export default {
               count++;
             }
             await logAudit(env.DB, auth, "SIMULATE_PAY_ON_TIME", "LEDGER", null, { cycle, meetingDate, count });
-            return jsonResponse({ success: true, message: `Simulated On-Time Payment (${meetingDate}) for ${count} authorized members.` });
+            return jsonResponse({ success: true, message: `Simulated On-Time Payment (${meetingDate}) for ${count} authorized members (Savings + EMI + Interest).` });
+          }
+
+          if (action === "SIMULATE_LOAN_REPAYMENT") {
+            const loanId = Number(body.loan_id);
+            const repayAmt = Number(body.amount || 0);
+            if (!loanId || repayAmt <= 0) {
+              return jsonResponse({ error: "Please select an active loan and enter a valid repayment amount." }, 400);
+            }
+            const loan = await env.DB.prepare("SELECT * FROM loans WHERE id = ?").bind(loanId).first();
+            if (!loan) return jsonResponse({ error: "Loan not found" }, 404);
+            const actualRepay = Math.min(repayAmt, loan.outstanding_principal);
+            const newOut = Math.max(0, loan.outstanding_principal - actualRepay);
+            const newStatus = newOut === 0 ? "CLOSED" : "ACTIVE";
+
+            await env.DB.prepare(
+              "UPDATE loans SET outstanding_principal = ?, status = ? WHERE id = ?"
+            ).bind(newOut, newStatus, loan.id).run();
+
+            await env.DB.prepare(`
+              INSERT INTO loan_payments (loan_id, member_id, payment_type, amount_principal, amount_interest, amount_penalty, total_paid, payment_date, notes)
+              VALUES (?, ?, 'PREPAYMENT', ?, 0, 0, ?, ?, ?)
+            `).bind(loan.id, loan.member_id, actualRepay, actualRepay, asOf, "Simulated Loan Repayment").run();
+
+            await recalculatePendingCycle(env.DB, cycle, asOf);
+            await logAudit(env.DB, auth, "SIMULATE_LOAN_REPAYMENT", "LOAN", loan.id, { amount: actualRepay, new_outstanding: newOut });
+            return jsonResponse({ success: true, message: `Simulated ₹${actualRepay.toLocaleString("en-IN")} loan repayment. New outstanding: ₹${newOut.toLocaleString("en-IN")}.` });
           }
 
           if (action === "MARK_MISSED_AND_FINE") {
@@ -376,6 +419,203 @@ export default {
           });
 
           return jsonResponse({ success: true });
+        }
+
+        // Download Historical Data CSV Template (Pre-populated with existing members & active loans)
+        if (path === "/api/historical/template" && request.method === "GET") {
+          const members = await env.DB.prepare("SELECT * FROM members WHERE active = 1 ORDER BY name ASC").all();
+          const loans = await env.DB.prepare("SELECT * FROM loans WHERE status = 'ACTIVE'").all();
+          const header = [
+            "member_name", "email", "phone", "historical_savings",
+            "emi_loan_original", "emi_loan_outstanding", "emi_monthly_installment", "emi_rate_pa", "emi_tenure_months", "emi_start_date",
+            "flex_loan_original", "flex_loan_outstanding", "flex_rate_pm", "flex_start_date",
+            "opening_pending_savings", "opening_pending_penalty", "opening_absence_fine", "notes"
+          ].join(",");
+
+          const csvEsc = (v) => {
+            const s = String(v === null || v === undefined ? "" : v);
+            return (s.includes(",") || s.includes('"') || s.includes("\n")) ? `"${s.replace(/"/g, '""')}"` : s;
+          };
+
+          let rows = [];
+          if (members.results.length > 0) {
+            for (const m of members.results) {
+              const emi = loans.results.find(l => l.member_id === m.id && l.loan_type === "EMI");
+              const flex = loans.results.find(l => l.member_id === m.id && l.loan_type === "FLEX");
+              rows.push([
+                m.name, m.email, m.phone || "", m.historical_savings || 0,
+                emi ? emi.principal_amount : 0, emi ? emi.outstanding_principal : 0, emi ? emi.emi_amount : 0, emi ? emi.interest_rate : 10, emi ? emi.tenure_months : 12, emi ? emi.start_date : "2026-12-15",
+                flex ? flex.principal_amount : 0, flex ? flex.outstanding_principal : 0, flex ? flex.interest_rate : 1, flex ? flex.start_date : "2026-12-15",
+                0, 0, 0, "Historical baseline as of Dec 2026"
+              ].map(csvEsc).join(","));
+            }
+          } else {
+            const sampleNames = [
+              "Devaraj", "Lokesh", "Mahesh N", "Ramakrishna",
+              "Satish", "Nitish", "Santhosha", "Shivakumar",
+              "Shivaraju", "Somegowda", "Sunilkumar", "Vinod Kumar"
+            ];
+            for (const name of sampleNames) {
+              const slug = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+              rows.push([
+                name, `${slug}@gmail.com`, "", 0,
+                0, 0, 0, 10, 12, "2026-12-15",
+                0, 0, 1, "2026-12-15",
+                0, 0, 0, "Historical baseline as of Dec 2026"
+              ].map(csvEsc).join(","));
+            }
+          }
+
+          const csvContent = [header, ...rows].join("\r\n");
+          return new Response(csvContent, {
+            headers: {
+              "Content-Type": "text/csv;charset=UTF-8",
+              "Content-Disposition": 'attachment; filename="pragati_historical_template.csv"'
+            }
+          });
+        }
+
+        // Import Historical Data (Members, Savings, Active EMI & 1% Flex Loans, Opening Pending Dues)
+        if (path === "/api/historical/import" && request.method === "POST") {
+          const body = await request.json();
+          const rows = Array.isArray(body.rows) ? body.rows : [];
+          if (rows.length === 0) return jsonResponse({ error: "No historical rows provided." }, 400);
+
+          const startMonth = (body.ledger_start_month || settings.ledger_start_month || "2027-01").trim();
+          const openingCashAdj = body.opening_cash_adjustment !== undefined ? Number(body.opening_cash_adjustment) : Number(settings.opening_corpus_adjustment || 0);
+          const replaceExistingLoans = Boolean(body.replace_existing_loans);
+
+          await env.DB.prepare(
+            "UPDATE settings SET ledger_start_month = ?, opening_corpus_adjustment = ? WHERE id = 1"
+          ).bind(startMonth, openingCashAdj).run();
+
+          if (replaceExistingLoans) {
+            await env.DB.prepare("DELETE FROM loan_payments").run();
+            await env.DB.prepare("DELETE FROM loans").run();
+          }
+
+          let importedCount = 0;
+          let loansImported = 0;
+
+          for (const r of rows) {
+            const name = (r.member_name || "").trim();
+            if (!name) continue;
+            const email = (r.email || `${name.toLowerCase().replace(/[^a-z0-9]/g, "")}@pragati.local`).toLowerCase().trim();
+            const phone = (r.phone || "").trim();
+            const histSav = Math.max(0, Number(r.historical_savings || 0));
+
+            let member = await env.DB.prepare(
+              "SELECT * FROM members WHERE LOWER(email) = ? OR LOWER(name) = ? ORDER BY id ASC LIMIT 1"
+            ).bind(email, name.toLowerCase()).first();
+
+            if (member) {
+              await env.DB.prepare(
+                "UPDATE members SET name = ?, email = ?, phone = ?, historical_savings = ?, active = 1, is_approved = 1 WHERE id = ?"
+              ).bind(name, email, phone || member.phone, histSav, member.id).run();
+            } else {
+              const ins = await env.DB.prepare(
+                "INSERT INTO members (name, email, phone, historical_savings, active, is_approved) VALUES (?, ?, ?, ?, 1, 1)"
+              ).bind(name, email, phone, histSav).run();
+              member = { id: ins.meta.last_row_id };
+            }
+
+            // Upsert Active EMI Loan if outstanding > 0
+            const emiOut = Math.max(0, Number(r.emi_loan_outstanding || 0));
+            const emiOrig = Math.max(emiOut, Number(r.emi_loan_original || 0));
+            if (emiOut > 0) {
+              const emiRate = Number(r.emi_rate_pa || 10);
+              const emiTenure = Math.max(1, Number(r.emi_tenure_months || 12));
+              const emiStart = r.emi_start_date || "2026-12-15";
+              let emiAmt = Number(r.emi_monthly_installment || 0);
+              if (emiAmt <= 0) {
+                const mr = (emiRate / 12) / 100;
+                emiAmt = mr === 0 ? Math.round(emiOrig / emiTenure) : Math.round((emiOrig * mr * Math.pow(1 + mr, emiTenure)) / (Math.pow(1 + mr, emiTenure) - 1));
+              }
+              const existingEmi = await env.DB.prepare(
+                "SELECT id FROM loans WHERE member_id = ? AND loan_type = 'EMI' AND status = 'ACTIVE'"
+              ).bind(member.id).first();
+              if (existingEmi) {
+                await env.DB.prepare(`
+                  UPDATE loans SET principal_amount = ?, outstanding_principal = ?, emi_amount = ?, interest_rate = ?, tenure_months = ?, start_date = ?
+                  WHERE id = ?
+                `).bind(emiOrig, emiOut, emiAmt, emiRate, emiTenure, emiStart, existingEmi.id).run();
+              } else {
+                await env.DB.prepare(`
+                  INSERT INTO loans (member_id, loan_type, principal_amount, outstanding_principal, interest_rate, tenure_months, emi_amount, start_date, status, use_dynamic_rate)
+                  VALUES (?, 'EMI', ?, ?, ?, ?, ?, ?, 'ACTIVE', 1)
+                `).bind(member.id, emiOrig, emiOut, emiRate, emiTenure, emiAmt, emiStart).run();
+              }
+              loansImported++;
+            }
+
+            // Upsert Active 1% Flex Loan if outstanding > 0
+            const flexOut = Math.max(0, Number(r.flex_loan_outstanding || 0));
+            const flexOrig = Math.max(flexOut, Number(r.flex_loan_original || 0));
+            if (flexOut > 0) {
+              const flexRate = Number(r.flex_rate_pm || 1);
+              const flexStart = r.flex_start_date || "2026-12-15";
+              const existingFlex = await env.DB.prepare(
+                "SELECT id FROM loans WHERE member_id = ? AND loan_type = 'FLEX' AND status = 'ACTIVE'"
+              ).bind(member.id).first();
+              if (existingFlex) {
+                await env.DB.prepare(`
+                  UPDATE loans SET principal_amount = ?, outstanding_principal = ?, interest_rate = ?, start_date = ?
+                  WHERE id = ?
+                `).bind(flexOrig, flexOut, flexRate, flexStart, existingFlex.id).run();
+              } else {
+                await env.DB.prepare(`
+                  INSERT INTO loans (member_id, loan_type, principal_amount, outstanding_principal, interest_rate, tenure_months, emi_amount, start_date, status, use_dynamic_rate)
+                  VALUES (?, 'FLEX', ?, ?, ?, 0, 0, ?, 'ACTIVE', 1)
+                `).bind(member.id, flexOrig, flexOut, flexRate, flexStart).run();
+              }
+              loansImported++;
+            }
+
+            // Opening Pending Savings / Penalty / Absence Fine carried into startMonth
+            const openSav = Math.max(0, Number(r.opening_pending_savings || 0));
+            const openPen = Math.max(0, Number(r.opening_pending_penalty || 0));
+            const openAbs = Math.max(0, Number(r.opening_absence_fine || 0));
+            if (openSav > 0 || openPen > 0 || openAbs > 0) {
+              await ensureMonthlyLedger(env.DB, startMonth);
+              const lRow = await env.DB.prepare(
+                "SELECT * FROM monthly_ledger WHERE cycle_month = ? AND member_id = ?"
+              ).bind(startMonth, member.id).first();
+              if (lRow) {
+                const cfgSav = Number(settings.monthly_saving_amount || 1000);
+                await env.DB.prepare(`
+                  UPDATE monthly_ledger
+                  SET saving_due = ?, late_penalty_due = ?, absence_fine_due = ?, attended = ?, interest_late_applied = ?
+                  WHERE id = ?
+                `).bind(
+                  cfgSav + openSav,
+                  openPen,
+                  openAbs,
+                  openAbs > 0 ? 0 : 1,
+                  openPen > 0 ? 1 : 0,
+                  lRow.id
+                ).run();
+              }
+            }
+
+            importedCount++;
+          }
+
+          await ensureMonthlyLedger(env.DB, startMonth);
+          await recalculatePendingCycle(env.DB, startMonth);
+
+          await logAudit(env.DB, auth, "HISTORICAL_IMPORTED", "SYSTEM", null, {
+            members_imported: importedCount,
+            loans_imported: loansImported,
+            ledger_start_month: startMonth,
+            opening_cash_adjustment: openingCashAdj
+          });
+
+          return jsonResponse({
+            success: true,
+            members_imported: importedCount,
+            loans_imported: loansImported,
+            ledger_start_month: startMonth
+          });
         }
 
         // Seed 12 Default Members if empty
@@ -490,6 +730,8 @@ export default {
           return jsonResponse({ success: true });
         }
 
+
+
         if (path === "/api/rates/delete" && request.method === "POST") {
           const { id } = await request.json();
           await env.DB.prepare("DELETE FROM rate_schedules WHERE id = ?").bind(id).run();
@@ -499,6 +741,8 @@ export default {
           return jsonResponse({ success: true });
         }
 
+
+
         if (path === "/api/ledger/recalculate" && request.method === "POST") {
           const { cycle } = await request.json();
           await recalculatePendingCycle(env.DB, cycle);
@@ -507,6 +751,8 @@ export default {
 
           return jsonResponse({ success: true });
         }
+
+
 
         // Members CRUD (Admin Only)
         // Supports pre-adding members with Gmail or approving pending users
@@ -1136,6 +1382,8 @@ export default {
           return jsonResponse({ success: true });
         }
 
+
+
         // Bulk Monthly Collection (Admin Only)
         // Multi-member select & batch collect
         if (path === "/api/ledger/bulk-collect" && request.method === "POST") {
@@ -1543,14 +1791,15 @@ async function computePendingMonthsFine(DB, memberId, cycle, savingsPenaltyPct, 
     settings = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
   }
   const asOf = asOfDate || new Date().toISOString().split("T")[0];
+  const startMonth = (settings && settings.ledger_start_month) || "2027-01";
 
   const rows = await DB.prepare(`
     SELECT cycle_month, saving_due, saving_paid, loan_principal_due, loan_principal_paid,
            loan_interest_due, loan_interest_paid, status, paid_date
     FROM monthly_ledger
-    WHERE member_id = ? AND cycle_month <= ? AND status != 'PAID'
+    WHERE member_id = ? AND cycle_month >= ? AND cycle_month <= ? AND status != 'PAID'
     ORDER BY cycle_month ASC
-  `).bind(memberId, cycle).all();
+  `).bind(memberId, startMonth, cycle).all();
 
   let totalPendingSavings = 0;
   let totalPendingPrincipal = 0;
@@ -1837,7 +2086,19 @@ async function getDashboardData(DB, cycle, asOfDate = null) {
   `).all();
 
   const ledgerWithPendingInfo = [];
+  let cycleSavingPaid = 0;
+  let cyclePrinPaid = 0;
+  let cycleIntPaid = 0;
+  let cyclePenPaid = 0;
+  let cycleAbsPaid = 0;
+
   for (const row of ledger.results) {
+    cycleSavingPaid += Number(row.saving_paid || 0);
+    cyclePrinPaid += Number(row.loan_principal_paid || 0);
+    cycleIntPaid += Number(row.loan_interest_paid || 0);
+    cyclePenPaid += Number(row.late_penalty_paid || 0);
+    cycleAbsPaid += Number(row.absence_fine_paid || 0);
+
     const pendingInfo = await computePendingMonthsFine(
       DB,
       row.member_id,
@@ -1853,12 +2114,42 @@ async function getDashboardData(DB, cycle, asOfDate = null) {
     });
   }
 
+  const cycleLoanRepayRow = await DB.prepare(`
+    SELECT COALESCE(SUM(amount_principal), 0) as prepay_prin, COALESCE(SUM(amount_interest + amount_penalty), 0) as prepay_int_fee
+    FROM loan_payments
+    WHERE payment_date LIKE ?
+  `).bind(`${cycle}-%`).first();
+
+  const cycleNewLoansRow = await DB.prepare(`
+    SELECT COALESCE(SUM(principal_amount), 0) as issued_sum
+    FROM loans
+    WHERE start_date LIKE ?
+  `).bind(`${cycle}-%`).first();
+
+  const cycleTotalCollection = cycleSavingPaid + cyclePrinPaid + cycleIntPaid + cyclePenPaid + cycleAbsPaid
+    + Number(cycleLoanRepayRow?.prepay_prin || 0) + Number(cycleLoanRepayRow?.prepay_int_fee || 0);
+  const cycleNewLoansIssued = Number(cycleNewLoansRow?.issued_sum || 0);
+  const openingCashBalance = cashInHand - cycleTotalCollection + cycleNewLoansIssued;
+
   return {
     cycle,
     cycleDate,
     asOfDate: asOf,
     meetingDateForCycle: getMeetingDateForCycle(settings, cycle),
     settings,
+    tallySummary: {
+      cycleSavingPaid,
+      cyclePrinPaid,
+      cycleLoanRepayPaid: Number(cycleLoanRepayRow?.prepay_prin || 0),
+      cycleIntPaid: cycleIntPaid + Number(cycleLoanRepayRow?.prepay_int_fee || 0),
+      cyclePenPaid,
+      cycleAbsPaid,
+      cycleTotalCollection,
+      openingCashBalance,
+      grossAvailableCash: openingCashBalance + cycleTotalCollection,
+      cycleNewLoansIssued,
+      closingCashBalance: openingCashBalance + cycleTotalCollection - cycleNewLoansIssued,
+    },
     rateSchedules: rateSchedules.results,
     activeRulesForCycle,
     summary: {
@@ -2127,6 +2418,7 @@ const HTML_UI = `<!DOCTYPE html>
           Members & Approvals <span id="pendingBadgeCount" class="hidden ml-1 bg-amber-400 text-slate-950 text-[10px] font-black px-1.5 py-0.2 rounded-full">0</span>
         </button>
         <button onclick="switchTab('settlement')" id="tab-settlement" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Group Closure Sheet</button>
+        <button onclick="switchTab('import')" id="tab-import" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Import &amp; Tally</button>
         <button onclick="switchTab('settings')" id="tab-settings" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Rules & Config</button>
         <button onclick="switchTab('audit')" id="tab-audit" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Audit Trail</button>
       </div>
@@ -2367,6 +2659,9 @@ const HTML_UI = `<!DOCTYPE html>
             </button>
             <button onclick="runSimulation('MARK_MISSED_AND_FINE')" class="bg-amber-600 hover:bg-amber-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
               Sim: Missed &amp; Apply Fine
+            </button>
+            <button onclick="openSimLoanRepayPrompt()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-2.5 py-1 rounded-lg shadow-sm transition">
+              Sim: Loan Repayment
             </button>
           </div>
         </div>
@@ -2668,6 +2963,171 @@ const HTML_UI = `<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- TAB: IMPORT HISTORICAL DATA & CASH TALLY -->
+    <section id="view-import" class="tab-view hidden space-y-6">
+      <!-- 1. HISTORICAL DATA TEMPLATE DOWNLOAD, UPLOAD & INLINE EDITOR -->
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="font-bold text-lg text-slate-900">Historical Register Import &amp; Baseline Editor</h2>
+            <p class="text-xs text-slate-500">
+              Download the CSV template, fill in your physical register balances up to Dec 2026, upload &amp; edit inline, and start automated ledger from <b>January 2027</b> (configurable).
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button onclick="downloadHistoricalTemplate()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow transition">
+              ⬇️ Download CSV Template
+            </button>
+            <button onclick="loadCurrentIntoHistoricalEditor()" class="bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs px-3.5 py-2 rounded-xl border transition">
+              Load Current DB into Editor
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3 bg-slate-50 p-4 rounded-xl border text-xs items-end">
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Upload Filled CSV File</label>
+            <input type="file" id="histCsvFile" accept=".csv" onchange="handleHistoricalCsvFile(this)" class="w-full text-xs bg-white border rounded-lg p-1.5" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Ledger Start Month *</label>
+            <input type="month" id="histStartMonth" value="2027-01" class="w-full border rounded-lg px-2.5 py-1.5 bg-white font-semibold" />
+          </div>
+          <div>
+            <label class="block font-semibold text-slate-700 mb-1">Opening Cash / Old Balance (₹)</label>
+            <input type="number" id="histOpeningCash" value="0" class="w-full border rounded-lg px-2.5 py-1.5 bg-white font-semibold" />
+          </div>
+          <label class="flex items-center gap-2 font-medium text-slate-700 pb-1.5 cursor-pointer">
+            <input type="checkbox" id="histReplaceLoans" class="w-4 h-4 accent-emerald-600 rounded" />
+            <span>Replace existing active loans</span>
+          </label>
+        </div>
+
+        <!-- Editable Historical Preview Table -->
+        <div class="overflow-x-auto border rounded-xl">
+          <table class="w-full text-xs text-left">
+            <thead class="bg-slate-100 text-slate-600 uppercase font-semibold">
+              <tr>
+                <th class="px-2.5 py-2">Member Name</th>
+                <th class="px-2 py-2">Email</th>
+                <th class="px-2 py-2 text-right">Hist. Savings (₹)</th>
+                <th class="px-2 py-2 text-right">EMI Orig (₹)</th>
+                <th class="px-2 py-2 text-right">EMI Outst. (₹)</th>
+                <th class="px-2 py-2 text-right">Monthly EMI (₹)</th>
+                <th class="px-2 py-2 text-right">1% Loan Outst. (₹)</th>
+                <th class="px-2 py-2 text-right">Open Pend. Sav</th>
+                <th class="px-2 py-2 text-right">Open Pen. / A.F.</th>
+                <th class="px-2 py-2 text-center">Del</th>
+              </tr>
+            </thead>
+            <tbody id="histPreviewBody" class="divide-y divide-slate-200">
+              <tr><td colspan="10" class="px-4 py-4 text-center text-slate-400">Upload a CSV file or click "Load Current DB into Editor" to view and edit historical rows.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <button onclick="addBlankHistoricalRow()" class="bg-white hover:bg-slate-100 text-slate-700 border font-semibold text-xs px-3 py-2 rounded-xl">
+            + Add Member Row
+          </button>
+          <button onclick="submitHistoricalImport()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow transition">
+            ✅ Save &amp; Import Historical Data
+          </button>
+        </div>
+      </div>
+
+      <!-- 2. EASY PHYSICAL REGISTER TALLY & DENOMINATION CALCULATOR -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+          <div class="flex justify-between items-center mb-3">
+            <div>
+              <h3 class="font-bold text-base text-slate-900">Cycle Collection &amp; Cash Tally</h3>
+              <p class="text-xs text-slate-500">Matches your physical register summary for <b id="tallyCycleLabel"></b></p>
+            </div>
+            <span id="tallyStatusBadge" class="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700">Live</span>
+          </div>
+
+          <div class="space-y-2 text-xs bg-slate-50 p-4 rounded-xl border">
+            <div class="flex justify-between"><span>Monthly Savings (M/S):</span><b id="tallySav">₹0</b></div>
+            <div class="flex justify-between"><span>EMI Principal Paid:</span><b id="tallyEmi">₹0</b></div>
+            <div class="flex justify-between"><span>1% Loan Repayments (Prepay/Foreclose):</span><b id="tallyLoanRepay">₹0</b></div>
+            <div class="flex justify-between"><span>Interest (EMI + 1% Flex):</span><b id="tallyInt">₹0</b></div>
+            <div class="flex justify-between"><span>Penalty (Late Fines):</span><b id="tallyPen">₹0</b></div>
+            <div class="flex justify-between"><span>Absence Fine (A/F):</span><b id="tallyAbs">₹0</b></div>
+            <div class="flex justify-between pt-2 border-t font-black text-sm text-emerald-800">
+              <span>Total Cycle Collection:</span><span id="tallyTotalColl">₹0</span>
+            </div>
+            <div class="flex justify-between pt-1 text-slate-600">
+              <span>+ Old Balance (Opening Cash):</span><b id="tallyOldBal">₹0</b>
+            </div>
+            <div class="flex justify-between text-slate-800 font-bold">
+              <span>= Gross Available Cash:</span><span id="tallyGrossCash">₹0</span>
+            </div>
+            <div class="flex justify-between text-red-600">
+              <span>&minus; New Loans Issued in Cycle:</span><b id="tallyNewLoans">₹0</b>
+            </div>
+            <div class="flex justify-between pt-2 border-t font-black text-base text-slate-900">
+              <span>Expected Closing Cash Balance:</span><span id="tallyClosingCash">₹0</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Physical Cash Denomination & Bank Tally -->
+        <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
+          <h3 class="font-bold text-base text-slate-900 mb-1">Physical Cash Denomination &amp; Bank Tally</h3>
+          <p class="text-xs text-slate-500 mb-3">Enter note counts &amp; cheque/UPI to tally against Cycle Collection or Closing Cash.</p>
+
+          <div class="grid grid-cols-2 gap-2.5 text-xs mb-4">
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹500 &times;</span>
+              <input id="den500" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹200 &times;</span>
+              <input id="den200" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹100 &times;</span>
+              <input id="den100" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹50 &times;</span>
+              <input id="den50" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹20 &times;</span>
+              <input id="den20" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="flex items-center justify-between bg-slate-50 px-3 py-1.5 rounded-lg border">
+              <span class="font-bold">₹10 &times;</span>
+              <input id="den10" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-20 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+            <div class="col-span-2 flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg border">
+              <span class="font-bold">Cheque / UPI / Bank Balance (₹):</span>
+              <input id="denBank" type="number" min="0" value="0" oninput="recalcDenominationTally()" class="w-32 border rounded px-2 py-1 text-right font-mono bg-white" />
+            </div>
+          </div>
+
+          <div class="bg-slate-50 p-3.5 rounded-xl border space-y-2 text-xs">
+            <div class="flex justify-between font-bold text-sm">
+              <span>Physical Cash + Bank Counted:</span>
+              <span id="denTotalCounted" class="text-indigo-800">₹0</span>
+            </div>
+            <div class="flex justify-between items-center">
+              <span>Compare Against:</span>
+              <select id="denCompareTarget" onchange="recalcDenominationTally()" class="border rounded px-2 py-1 bg-white font-semibold">
+                <option value="COLLECTION">Total Cycle Collection</option>
+                <option value="CLOSING">Expected Closing Cash Balance</option>
+              </select>
+            </div>
+            <div id="denDiffBanner" class="p-2.5 rounded-lg font-bold text-center bg-slate-200 text-slate-700">
+              Enter denominations to tally
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB 6: RULES, EFFECTIVE RATES & ADMIN CONFIG -->
     <section id="view-settings" class="tab-view hidden space-y-6">
       <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
@@ -2793,6 +3253,10 @@ const HTML_UI = `<!DOCTYPE html>
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Admin Password / PIN</label>
             <input id="cfgPin" type="password" class="w-full border rounded-lg px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 mb-1">Ledger Calculation Start Month</label>
+            <input id="cfgLedgerStartMonth" type="month" value="2027-01" class="w-full border rounded-lg px-3 py-2" />
           </div>
         </div>
         <button onclick="saveSettings()" class="mt-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm px-6 py-2.5 rounded-xl shadow transition">
@@ -3587,8 +4051,11 @@ const HTML_UI = `<!DOCTYPE html>
       loadApp();
     }
 
+    let INITIAL_CYCLE_SYNCED = false;
+
     async function loadApp() {
-      const cycle = document.getElementById("cyclePicker").value;
+      const cycleEl = document.getElementById("cyclePicker");
+      const cycle = cycleEl.value;
       const asOfEl = document.getElementById("simAsOfDate");
       const asOfParam = (asOfEl && asOfEl.value) ? \`&as_of=\${asOfEl.value}\` : "";
       STATE = await api(\`/api/dashboard?cycle=\${cycle}\${asOfParam}\`);
@@ -3601,6 +4068,15 @@ const HTML_UI = `<!DOCTYPE html>
           authEl.classList.add("flex");
         }
         return alert(STATE.error);
+      }
+
+      if (!INITIAL_CYCLE_SYNCED) {
+        INITIAL_CYCLE_SYNCED = true;
+        const startMo = STATE.settings && STATE.settings.ledger_start_month;
+        if (startMo && startMo > cycle) {
+          cycleEl.value = startMo;
+          return loadApp();
+        }
       }
 
       document.getElementById("groupTitle").innerText = STATE.settings.group_name;
@@ -3736,6 +4212,30 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("cfgFlexMax").value = s.flex_loan_max;
       document.getElementById("cfgAdj").value = s.opening_corpus_adjustment;
       document.getElementById("cfgPin").value = s.admin_pin;
+      const cfgStartEl = document.getElementById("cfgLedgerStartMonth");
+      if (cfgStartEl) cfgStartEl.value = s.ledger_start_month || "2027-01";
+      const histStartEl = document.getElementById("histStartMonth");
+      if (histStartEl) histStartEl.value = s.ledger_start_month || "2027-01";
+      const histOpenEl = document.getElementById("histOpeningCash");
+      if (histOpenEl) histOpenEl.value = s.opening_corpus_adjustment || 0;
+
+      if (data.tallySummary) {
+        const ts = data.tallySummary;
+        const elLbl = document.getElementById("tallyCycleLabel");
+        if (elLbl) elLbl.innerText = data.cycle;
+        document.getElementById("tallySav").innerText = "₹" + ts.cycleSavingPaid.toLocaleString("en-IN");
+        document.getElementById("tallyEmi").innerText = "₹" + ts.cyclePrinPaid.toLocaleString("en-IN");
+        document.getElementById("tallyLoanRepay").innerText = "₹" + ts.cycleLoanRepayPaid.toLocaleString("en-IN");
+        document.getElementById("tallyInt").innerText = "₹" + ts.cycleIntPaid.toLocaleString("en-IN");
+        document.getElementById("tallyPen").innerText = "₹" + ts.cyclePenPaid.toLocaleString("en-IN");
+        document.getElementById("tallyAbs").innerText = "₹" + ts.cycleAbsPaid.toLocaleString("en-IN");
+        document.getElementById("tallyTotalColl").innerText = "₹" + ts.cycleTotalCollection.toLocaleString("en-IN");
+        document.getElementById("tallyOldBal").innerText = "₹" + ts.openingCashBalance.toLocaleString("en-IN");
+        document.getElementById("tallyGrossCash").innerText = "₹" + ts.grossAvailableCash.toLocaleString("en-IN");
+        document.getElementById("tallyNewLoans").innerText = "₹" + ts.cycleNewLoansIssued.toLocaleString("en-IN");
+        document.getElementById("tallyClosingCash").innerText = "₹" + ts.closingCashBalance.toLocaleString("en-IN");
+        recalcDenominationTally();
+      }
 
       const curDay = s.meeting_day || 15;
       const curEff = s.meeting_day_effective_from || "2015-01";
@@ -4769,6 +5269,7 @@ const HTML_UI = `<!DOCTYPE html>
         flex_loan_max: Number(document.getElementById("cfgFlexMax").value),
         opening_corpus_adjustment: Number(document.getElementById("cfgAdj").value),
         admin_pin: document.getElementById("cfgPin").value,
+        ledger_start_month: document.getElementById("cfgLedgerStartMonth")?.value || "2027-01",
       });
       const newCid = document.getElementById("cfgGoogleClientId").value.trim();
       if (newCid) window.APP_CONFIG.google_client_id = newCid;
@@ -4791,6 +5292,232 @@ const HTML_UI = `<!DOCTYPE html>
       if (res.error) return alert(res.error);
       alert(res.message);
       loadApp();
+    }
+
+    async function openSimLoanRepayPrompt() {
+      const activeLoans = (STATE && STATE.loans) ? STATE.loans : [];
+      if (activeLoans.length === 0) return alert("No active loans found to simulate repayment.");
+      const listStr = activeLoans.map((l, idx) => \`\${idx + 1}. \${l.member_name} (\${l.loan_type}, Outst: ₹\${l.outstanding_principal})\`).join("\\n");
+      const pick = prompt(\`Select loan number to simulate repayment:\\n\\n\${listStr}\`, "1");
+      if (!pick) return;
+      const loan = activeLoans[Number(pick) - 1];
+      if (!loan) return alert("Invalid selection.");
+      const amtStr = prompt(\`Enter repayment amount for \${loan.member_name} (Outstanding: ₹\${loan.outstanding_principal}):\`, String(loan.outstanding_principal));
+      if (!amtStr) return;
+      const amt = Number(amtStr);
+      if (!amt || amt <= 0) return alert("Invalid repayment amount.");
+
+      const cycle = document.getElementById("cyclePicker").value;
+      const asOf = document.getElementById("simAsOfDate")?.value || todayStr;
+      const res = await api("/api/admin/simulate", "POST", {
+        action: "SIMULATE_LOAN_REPAYMENT",
+        cycle,
+        as_of_date: asOf,
+        loan_id: loan.id,
+        amount: amt
+      });
+      if (res.error) return alert(res.error);
+      alert(res.message);
+      loadApp();
+    }
+
+    let HIST_ROWS = [];
+
+    async function downloadHistoricalTemplate() {
+      const headers = {};
+      if (AUTH_TOKEN) headers["X-Auth-Token"] = AUTH_TOKEN;
+      if (ADMIN_PIN) headers["X-Admin-Pin"] = ADMIN_PIN;
+      const res = await fetch("/api/historical/template", { headers });
+      if (!res.ok) return alert("Failed to download template.");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "pragati_historical_template.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function loadCurrentIntoHistoricalEditor() {
+      if (!STATE || !STATE.members) return;
+      HIST_ROWS = STATE.members.map(m => {
+        const emi = (STATE.loans || []).find(l => l.member_id === m.id && l.loan_type === "EMI");
+        const flex = (STATE.loans || []).find(l => l.member_id === m.id && l.loan_type === "FLEX");
+        return {
+          member_name: m.name || "",
+          email: m.email || "",
+          phone: m.phone || "",
+          historical_savings: Number(m.historical_savings || 0),
+          emi_loan_original: emi ? Number(emi.principal_amount) : 0,
+          emi_loan_outstanding: emi ? Number(emi.outstanding_principal) : 0,
+          emi_monthly_installment: emi ? Number(emi.emi_amount) : 0,
+          emi_rate_pa: emi ? Number(emi.interest_rate) : 10,
+          emi_tenure_months: emi ? Number(emi.tenure_months) : 12,
+          emi_start_date: emi ? emi.start_date : "2026-12-15",
+          flex_loan_original: flex ? Number(flex.principal_amount) : 0,
+          flex_loan_outstanding: flex ? Number(flex.outstanding_principal) : 0,
+          flex_rate_pm: flex ? Number(flex.interest_rate) : 1,
+          flex_start_date: flex ? flex.start_date : "2026-12-15",
+          opening_pending_savings: 0,
+          opening_pending_penalty: 0,
+          opening_absence_fine: 0,
+          notes: ""
+        };
+      });
+      renderHistoricalPreview();
+    }
+
+    function parseCsvText(text) {
+      const lines = text.replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split("\\n").filter(l => l.trim().length > 0);
+      if (lines.length < 2) return [];
+      const splitRow = (line) => {
+        const res = [];
+        let cur = "", inQ = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+          else if (ch === '"') { inQ = !inQ; }
+          else if (ch === ',' && !inQ) { res.push(cur); cur = ""; }
+          else { cur += ch; }
+        }
+        res.push(cur);
+        return res;
+      };
+      const headers = splitRow(lines[0]).map(h => h.trim());
+      return lines.slice(1).map(line => {
+        const vals = splitRow(line);
+        const obj = {};
+        headers.forEach((h, i) => { obj[h] = (vals[i] !== undefined ? vals[i].trim() : ""); });
+        return obj;
+      });
+    }
+
+    function handleHistoricalCsvFile(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const parsed = parseCsvText(e.target.result);
+        if (parsed.length === 0) return alert("CSV file has no data rows.");
+        HIST_ROWS = parsed.map(r => ({
+          member_name: r.member_name || "",
+          email: r.email || "",
+          phone: r.phone || "",
+          historical_savings: Number(r.historical_savings || 0),
+          emi_loan_original: Number(r.emi_loan_original || 0),
+          emi_loan_outstanding: Number(r.emi_loan_outstanding || 0),
+          emi_monthly_installment: Number(r.emi_monthly_installment || 0),
+          emi_rate_pa: Number(r.emi_rate_pa || 10),
+          emi_tenure_months: Number(r.emi_tenure_months || 12),
+          emi_start_date: r.emi_start_date || "2026-12-15",
+          flex_loan_original: Number(r.flex_loan_original || 0),
+          flex_loan_outstanding: Number(r.flex_loan_outstanding || 0),
+          flex_rate_pm: Number(r.flex_rate_pm || 1),
+          flex_start_date: r.flex_start_date || "2026-12-15",
+          opening_pending_savings: Number(r.opening_pending_savings || 0),
+          opening_pending_penalty: Number(r.opening_pending_penalty || 0),
+          opening_absence_fine: Number(r.opening_absence_fine || 0),
+          notes: r.notes || ""
+        }));
+        renderHistoricalPreview();
+      };
+      reader.readAsText(file);
+    }
+
+    function renderHistoricalPreview() {
+      const tbody = document.getElementById("histPreviewBody");
+      if (!tbody) return;
+      if (HIST_ROWS.length === 0) {
+        tbody.innerHTML = \`<tr><td colspan="10" class="px-4 py-4 text-center text-slate-400">No rows loaded. Upload a CSV or click "Load Current DB into Editor".</td></tr>\`;
+        return;
+      }
+      tbody.innerHTML = HIST_ROWS.map((r, i) => \`<tr>
+        <td class="px-2 py-1.5"><input value="\${(r.member_name || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'member_name', this.value)" class="w-28 border rounded px-1.5 py-1" /></td>
+        <td class="px-2 py-1.5"><input value="\${(r.email || '').replace(/"/g, '&quot;')}" onchange="updateHistCell(\${i}, 'email', this.value)" class="w-36 border rounded px-1.5 py-1 font-mono" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.historical_savings}" onchange="updateHistCell(\${i}, 'historical_savings', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_loan_original}" onchange="updateHistCell(\${i}, 'emi_loan_original', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_loan_outstanding}" onchange="updateHistCell(\${i}, 'emi_loan_outstanding', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right font-bold" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.emi_monthly_installment}" onchange="updateHistCell(\${i}, 'emi_monthly_installment', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.flex_loan_outstanding}" onchange="updateHistCell(\${i}, 'flex_loan_outstanding', Number(this.value))" class="w-24 border rounded px-1.5 py-1 text-right font-bold" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.opening_pending_savings}" onchange="updateHistCell(\${i}, 'opening_pending_savings', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
+        <td class="px-2 py-1.5"><input type="number" value="\${r.opening_pending_penalty}" onchange="updateHistCell(\${i}, 'opening_pending_penalty', Number(this.value))" class="w-20 border rounded px-1.5 py-1 text-right" /></td>
+        <td class="px-2 py-1.5 text-center"><button onclick="removeHistoricalRow(\${i})" class="text-red-600 hover:underline font-bold">&times;</button></td>
+      </tr>\`).join("");
+    }
+
+    function updateHistCell(idx, key, val) {
+      if (HIST_ROWS[idx]) HIST_ROWS[idx][key] = val;
+    }
+
+    function addBlankHistoricalRow() {
+      HIST_ROWS.push({
+        member_name: "", email: "", phone: "", historical_savings: 0,
+        emi_loan_original: 0, emi_loan_outstanding: 0, emi_monthly_installment: 0, emi_rate_pa: 10, emi_tenure_months: 12, emi_start_date: "2026-12-15",
+        flex_loan_original: 0, flex_loan_outstanding: 0, flex_rate_pm: 1, flex_start_date: "2026-12-15",
+        opening_pending_savings: 0, opening_pending_penalty: 0, opening_absence_fine: 0, notes: ""
+      });
+      renderHistoricalPreview();
+    }
+
+    function removeHistoricalRow(idx) {
+      HIST_ROWS.splice(idx, 1);
+      renderHistoricalPreview();
+    }
+
+    async function submitHistoricalImport() {
+      if (HIST_ROWS.length === 0) return alert("No rows to import.");
+      const startMonth = document.getElementById("histStartMonth").value || "2027-01";
+      const openingCash = Number(document.getElementById("histOpeningCash").value || 0);
+      const replaceLoans = document.getElementById("histReplaceLoans").checked;
+
+      if (!confirm(\`Import \${HIST_ROWS.length} historical member records starting from \${startMonth}?\`)) return;
+
+      const res = await api("/api/historical/import", "POST", {
+        rows: HIST_ROWS,
+        ledger_start_month: startMonth,
+        opening_cash_adjustment: openingCash,
+        replace_existing_loans: replaceLoans
+      });
+      if (res.error) return alert(res.error);
+      alert(\`Historical Import Successful! Members: \${res.members_imported}, Active Loans: \${res.loans_imported}, Start Month: \${res.ledger_start_month}\`);
+      document.getElementById("cyclePicker").value = res.ledger_start_month;
+      loadApp();
+    }
+
+    function recalcDenominationTally() {
+      const n500 = Number(document.getElementById("den500")?.value || 0) * 500;
+      const n200 = Number(document.getElementById("den200")?.value || 0) * 200;
+      const n100 = Number(document.getElementById("den100")?.value || 0) * 100;
+      const n50 = Number(document.getElementById("den50")?.value || 0) * 50;
+      const n20 = Number(document.getElementById("den20")?.value || 0) * 20;
+      const n10 = Number(document.getElementById("den10")?.value || 0) * 10;
+      const bank = Number(document.getElementById("denBank")?.value || 0);
+      const counted = n500 + n200 + n100 + n50 + n20 + n10 + bank;
+
+      const elCounted = document.getElementById("denTotalCounted");
+      if (elCounted) elCounted.innerText = "₹" + counted.toLocaleString("en-IN");
+
+      const banner = document.getElementById("denDiffBanner");
+      if (!banner || !STATE || !STATE.tallySummary) return;
+
+      const targetMode = document.getElementById("denCompareTarget")?.value || "COLLECTION";
+      const expected = targetMode === "CLOSING"
+        ? STATE.tallySummary.closingCashBalance
+        : STATE.tallySummary.cycleTotalCollection;
+      const diff = counted - expected;
+
+      if (counted === 0 && expected === 0) {
+        banner.innerText = "No collections yet in this cycle (₹0)";
+        banner.className = "p-2.5 rounded-lg font-bold text-center bg-slate-200 text-slate-700";
+      } else if (diff === 0) {
+        banner.innerText = \`✅ TALLIED! Matches ₹\${expected.toLocaleString("en-IN")} exactly (₹0 difference)\`;
+        banner.className = "p-2.5 rounded-lg font-bold text-center bg-emerald-100 text-emerald-900 border border-emerald-300";
+      } else {
+        banner.innerText = \`⚠️ Difference: \${diff > 0 ? '+' : '-'}₹\${Math.abs(diff).toLocaleString("en-IN")} (Expected: ₹\${expected.toLocaleString("en-IN")})\`;
+        banner.className = "p-2.5 rounded-lg font-bold text-center bg-amber-100 text-amber-900 border border-amber-300";
+      }
     }
 
     async function saveMeetingDay() {
