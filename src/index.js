@@ -141,15 +141,17 @@ export default {
           const dashData = await getDashboardData(env.DB, cycle, asOf);
           
           if (auth.role === "MEMBER") {
-            const memberPersonal = await getMemberPersonalData(env.DB, auth.member.id);
+            const memberPersonal = await getMemberPersonalData(env.DB, auth.member.id, cycle, asOf);
             return jsonResponse({
               role: "MEMBER",
               cycle: dashData.cycle,
               cycleDate: dashData.cycleDate,
+              meetingDateForCycle: dashData.meetingDateForCycle,
               settings: {
                 group_name: dashData.settings.group_name,
                 monthly_saving_amount: dashData.settings.monthly_saving_amount,
                 max_loan_savings_pct: dashData.settings.max_loan_savings_pct,
+                ledger_start_month: dashData.settings.ledger_start_month || "2027-01",
               },
               activeRulesForCycle: dashData.activeRulesForCycle,
               summary: dashData.summary,
@@ -1637,14 +1639,19 @@ async function handleUserLogin(DB, settings, { email, name, avatarUrl, googleSub
   });
 }
 
-async function getMemberPersonalData(DB, memberId) {
+async function getMemberPersonalData(DB, memberId, requestedCycle = null, asOfDate = null) {
   const member = await DB.prepare("SELECT * FROM members WHERE id = ?").bind(memberId).first();
   if (!member) return null;
 
-  const cycle = getCurrentCycle();
-  await ensureMonthlyLedger(DB, cycle);
+  const settings = await DB.prepare("SELECT * FROM settings WHERE id = 1").first();
+  const startMo = (settings && settings.ledger_start_month) || "2027-01";
+  const curMo = getCurrentCycle();
+  const cycle = requestedCycle || (startMo > curMo ? startMo : curMo);
+  const asOf = asOfDate || new Date().toISOString().split("T")[0];
 
-  const dashData = await getDashboardData(DB, cycle);
+  await ensureMonthlyLedger(DB, cycle, asOf);
+
+  const dashData = await getDashboardData(DB, cycle, asOf);
   const equity = dashData.equityBreakdown.find(e => e.member_id === memberId) || {
     ownSavings: member.historical_savings,
     profitShare: 0,
@@ -1660,12 +1667,18 @@ async function getMemberPersonalData(DB, memberId) {
   `).bind(memberId).all();
 
   const myLedgerHistory = await DB.prepare(`
-    SELECT * FROM monthly_ledger WHERE member_id = ? ORDER BY cycle_month DESC LIMIT 12
+    SELECT * FROM monthly_ledger WHERE member_id = ? ORDER BY cycle_month DESC LIMIT 24
   `).bind(memberId).all();
 
   const myPaymentHistory = await DB.prepare(`
-    SELECT * FROM loan_payments WHERE member_id = ? ORDER BY payment_date DESC LIMIT 10
+    SELECT * FROM loan_payments WHERE member_id = ? ORDER BY payment_date DESC LIMIT 15
   `).bind(memberId).all();
+
+  const currentRow = dashData.ledger.find(r => r.member_id === memberId)
+    || myLedgerHistory.results.find(r => r.cycle_month === cycle)
+    || null;
+
+  const pendingMonthsRows = myLedgerHistory.results.filter(r => r.status !== "PAID");
 
   return {
     member: {
@@ -1686,7 +1699,9 @@ async function getMemberPersonalData(DB, memberId) {
     loans: myLoans.results,
     activeLoansCount: myLoans.results.filter(l => l.status === "ACTIVE").length,
     activeLoansBalance: equity.activeLoanDeduction,
-    currentCycleDemand: myLedgerHistory.results.find(r => r.cycle_month === cycle) || null,
+    meetingDateForCycle: dashData.meetingDateForCycle,
+    currentCycleDemand: currentRow,
+    pendingMonthsRows,
     ledgerHistory: myLedgerHistory.results,
     paymentHistory: myPaymentHistory.results,
     clubSummary: {
@@ -2467,15 +2482,120 @@ const HTML_UI = `<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- This Month's Demand Card -->
-    <div class="bg-white rounded-2xl border shadow-sm p-5">
-      <h3 class="font-bold text-base text-slate-900 mb-1">My Current Monthly Contribution & Dues</h3>
-      <p class="text-xs text-slate-500 mb-3">Meeting dues for cycle <span id="memDemandCycle" class="font-bold text-slate-800"></span>:</p>
-      <div id="memDemandBreakdown" class="p-4 bg-slate-50 rounded-xl border grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-        <div><span class="text-xs text-slate-500 block">Monthly Savings</span><b id="memDueSav">₹0</b></div>
-        <div><span class="text-xs text-slate-500 block">Loan Principal / EMI</span><b id="memDuePrin">₹0</b></div>
-        <div><span class="text-xs text-slate-500 block">Loan Interest</span><b id="memDueInt">₹0</b></div>
-        <div><span class="text-xs text-slate-500 block">Status</span><span id="memDueStatus" class="font-bold">PENDING</span></div>
+    <!-- This Month's Demand Card (Enhanced with Detailed Breakup & Tabular Pending Dues) -->
+    <div class="bg-white rounded-2xl border shadow-sm p-5 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="font-bold text-base text-slate-900">My Current Monthly Contribution &amp; Dues</h3>
+          <p class="text-xs text-slate-500">
+            Cycle <span id="memDemandCycle" class="font-bold text-slate-800"></span>
+            &bull; Meeting Due Date: <span id="memMeetingDateLabel" class="font-bold text-emerald-800">15th</span>
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="memDueStatus" class="text-xs font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-800">PENDING</span>
+          <button onclick="toggleMemberDuesDetails()" id="btnToggleMemDetails" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-1.5 rounded-xl shadow-sm transition">
+            📊 View Detailed Breakup
+          </button>
+        </div>
+      </div>
+
+      <div id="memDemandBreakdown" class="p-4 bg-slate-50 rounded-xl border grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-sm">
+        <div>
+          <span class="text-[11px] text-slate-500 block">Monthly Savings</span>
+          <b id="memDueSav" class="text-slate-900">₹0</b>
+          <span id="memPaidSavSub" class="text-[10px] text-slate-400 block">Paid: ₹0</span>
+        </div>
+        <div>
+          <span class="text-[11px] text-slate-500 block">EMI / Loan Prin.</span>
+          <b id="memDuePrin" class="text-slate-900">₹0</b>
+          <span id="memPaidPrinSub" class="text-[10px] text-slate-400 block">Paid: ₹0</span>
+        </div>
+        <div>
+          <span class="text-[11px] text-slate-500 block">Loan Interest</span>
+          <b id="memDueInt" class="text-slate-900">₹0</b>
+          <span id="memPaidIntSub" class="text-[10px] text-slate-400 block">Paid: ₹0</span>
+        </div>
+        <div>
+          <span class="text-[11px] text-slate-500 block">Late Fines &amp; Pen.</span>
+          <b id="memDuePen" class="text-amber-700">₹0</b>
+          <span id="memPaidPenSub" class="text-[10px] text-slate-400 block">Paid: ₹0</span>
+        </div>
+        <div>
+          <span class="text-[11px] text-slate-500 block">Attendance / A.F.</span>
+          <b id="memDueAtt" class="text-emerald-700">Present (₹0)</b>
+          <span id="memPaidAbsSub" class="text-[10px] text-slate-400 block">Paid: ₹0</span>
+        </div>
+        <div class="bg-white p-2 rounded-lg border border-emerald-200">
+          <span class="text-[11px] text-emerald-800 font-semibold block">Net Balance Due</span>
+          <b id="memNetBalanceDue" class="text-base font-black text-emerald-800">₹0</b>
+        </div>
+      </div>
+
+      <!-- EXPANDABLE TABULAR DETAILED BREAKUP -->
+      <div id="memDetailedBreakupPanel" class="hidden space-y-5 pt-2 border-t border-slate-200">
+        <!-- 1. Current Cycle Itemized Breakup Table -->
+        <div>
+          <h4 class="font-bold text-xs uppercase tracking-wider text-slate-700 mb-2">1. Current Cycle Itemized Dues &amp; Fine Breakdown</h4>
+          <div class="overflow-x-auto border rounded-xl">
+            <table class="w-full text-xs text-left">
+              <thead class="bg-slate-100 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th class="px-3 py-2">Category / Item</th>
+                  <th class="px-3 py-2 text-right">Due (₹)</th>
+                  <th class="px-3 py-2 text-right">Paid (₹)</th>
+                  <th class="px-3 py-2 text-right">Balance (₹)</th>
+                  <th class="px-3 py-2">Calculation &amp; Notes</th>
+                </tr>
+              </thead>
+              <tbody id="memItemizedBody" class="divide-y divide-slate-200"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 2. Pending-Months Fine Calculation Breakdown (if any) -->
+        <div id="memPendingFineCalcWrap" class="hidden">
+          <h4 class="font-bold text-xs uppercase tracking-wider text-amber-800 mb-2">2. Late Payment Fine Calculation (By Month)</h4>
+          <div class="overflow-x-auto border border-amber-200 rounded-xl">
+            <table class="w-full text-xs text-left">
+              <thead class="bg-amber-50 text-amber-900 uppercase font-semibold">
+                <tr>
+                  <th class="px-3 py-2">Month</th>
+                  <th class="px-3 py-2">Due Date</th>
+                  <th class="px-3 py-2 text-right">Pending Savings</th>
+                  <th class="px-3 py-2 text-right">Savings Fine</th>
+                  <th class="px-3 py-2 text-right">Pending EMI/Loan</th>
+                  <th class="px-3 py-2 text-right">Loan Fine</th>
+                  <th class="px-3 py-2 text-right">Total Fine</th>
+                </tr>
+              </thead>
+              <tbody id="memPendingFineCalcBody" class="divide-y divide-amber-100"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 3. All Pending & Monthly Ledger Statement Table -->
+        <div>
+          <h4 class="font-bold text-xs uppercase tracking-wider text-slate-700 mb-2">3. Monthly Pending Dues &amp; Payment History (All Months)</h4>
+          <div class="overflow-x-auto border rounded-xl">
+            <table class="w-full text-xs text-left">
+              <thead class="bg-slate-100 text-slate-600 uppercase font-semibold">
+                <tr>
+                  <th class="px-3 py-2">Cycle</th>
+                  <th class="px-2 py-2 text-center">Attendance</th>
+                  <th class="px-2 py-2 text-right">Savings (Due/Paid)</th>
+                  <th class="px-2 py-2 text-right">EMI/Prin (Due/Paid)</th>
+                  <th class="px-2 py-2 text-right">Interest (Due/Paid)</th>
+                  <th class="px-2 py-2 text-right">Late Fine (Due/Paid)</th>
+                  <th class="px-2 py-2 text-right">A/F (Due/Paid)</th>
+                  <th class="px-3 py-2 text-right">Balance Due</th>
+                  <th class="px-3 py-2 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody id="memAllMonthsBody" class="divide-y divide-slate-200"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -4110,14 +4230,100 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("memKpiProfit").innerText = "+₹" + p.profitShare.toLocaleString("en-IN");
 
       document.getElementById("memDemandCycle").innerText = data.cycle;
+      const memMeetLbl = document.getElementById("memMeetingDateLabel");
+      if (memMeetLbl) memMeetLbl.innerText = p.meetingDateForCycle || data.meetingDateForCycle || \`\${data.cycle}-15\`;
+
       if (p.currentCycleDemand) {
         const d = p.currentCycleDemand;
-        document.getElementById("memDueSav").innerText = "₹" + d.saving_due;
-        document.getElementById("memDuePrin").innerText = "₹" + d.loan_principal_due;
-        document.getElementById("memDueInt").innerText = "₹" + d.loan_interest_due;
-        document.getElementById("memDueStatus").innerText = d.status;
-        document.getElementById("memDueStatus").className = \`font-bold \${d.status === 'PAID' ? 'text-emerald-700' : 'text-amber-700'}\`;
+        const savBal = Math.max(0, (d.saving_due || 0) - (d.saving_paid || 0));
+        const prinBal = Math.max(0, (d.loan_principal_due || 0) - (d.loan_principal_paid || 0));
+        const intBal = Math.max(0, (d.loan_interest_due || 0) - (d.loan_interest_paid || 0));
+        const penBal = Math.max(0, (d.late_penalty_due || 0) - (d.late_penalty_paid || 0));
+        const absBal = Math.max(0, (d.absence_fine_due || 0) - (d.absence_fine_paid || 0));
+        const netBal = savBal + prinBal + intBal + penBal + absBal;
+
+        document.getElementById("memDueSav").innerText = "₹" + (d.saving_due || 0).toLocaleString("en-IN");
+        document.getElementById("memPaidSavSub").innerText = \`Paid: ₹\${(d.saving_paid || 0).toLocaleString("en-IN")}\`;
+        document.getElementById("memDuePrin").innerText = "₹" + (d.loan_principal_due || 0).toLocaleString("en-IN");
+        document.getElementById("memPaidPrinSub").innerText = \`Paid: ₹\${(d.loan_principal_paid || 0).toLocaleString("en-IN")}\`;
+        document.getElementById("memDueInt").innerText = "₹" + (d.loan_interest_due || 0).toLocaleString("en-IN");
+        document.getElementById("memPaidIntSub").innerText = \`Paid: ₹\${(d.loan_interest_paid || 0).toLocaleString("en-IN")}\`;
+        document.getElementById("memDuePen").innerText = "₹" + (d.late_penalty_due || 0).toLocaleString("en-IN");
+        document.getElementById("memPaidPenSub").innerText = \`Paid: ₹\${(d.late_penalty_paid || 0).toLocaleString("en-IN")}\`;
+        document.getElementById("memDueAtt").innerText = d.attended ? "✅ Present (₹0)" : \`❌ Absent (₹\${d.absence_fine_due || 0})\`;
+        document.getElementById("memDueAtt").className = d.attended ? "text-emerald-700" : "text-red-600";
+        document.getElementById("memPaidAbsSub").innerText = \`Paid: ₹\${(d.absence_fine_paid || 0).toLocaleString("en-IN")}\`;
+        document.getElementById("memNetBalanceDue").innerText = "₹" + netBal.toLocaleString("en-IN");
+
+        const stEl = document.getElementById("memDueStatus");
+        stEl.innerText = d.status;
+        stEl.className = \`text-xs font-bold px-2.5 py-1 rounded-full \${d.status === 'PAID' ? 'bg-emerald-100 text-emerald-800' : (d.status === 'PARTIAL' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800')}\`;
+
+        // Populate Itemized Breakup Table
+        const itemRows = [
+          { label: "Monthly Savings (M/S)", due: d.saving_due || 0, paid: d.saving_paid || 0, bal: savBal, note: "Regular monthly club contribution" },
+          { label: "EMI / Loan Principal", due: d.loan_principal_due || 0, paid: d.loan_principal_paid || 0, bal: prinBal, note: "Scheduled monthly EMI principal" },
+          { label: "Loan Interest", due: d.loan_interest_due || 0, paid: d.loan_interest_paid || 0, bal: intBal, note: d.applied_interest_rate_info || "EMI + 1% Flex monthly interest" },
+          { label: "Late Payment Fine / Penalty", due: d.late_penalty_due || 0, paid: d.late_penalty_paid || 0, bal: penBal, note: (d.pending_fine_info && d.pending_fine_info.pendingMonthsCount > 0) ? \`Calculated across \${d.pending_fine_info.pendingMonthsCount} overdue month(s)\` : "No overdue penalty" },
+          { label: "Meeting Absence Fine (A/F)", due: d.absence_fine_due || 0, paid: d.absence_fine_paid || 0, bal: absBal, note: d.attended ? "Marked Present at meeting" : "Marked Absent at meeting" },
+        ];
+        const totalDue = itemRows.reduce((s, r) => s + r.due, 0);
+        const totalPaid = itemRows.reduce((s, r) => s + r.paid, 0);
+
+        document.getElementById("memItemizedBody").innerHTML = itemRows.map(r => \`<tr>
+          <td class="px-3 py-2 font-semibold text-slate-800">\${r.label}</td>
+          <td class="px-3 py-2 text-right">₹\${r.due.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2 text-right text-emerald-700">₹\${r.paid.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2 text-right font-bold \${r.bal > 0 ? 'text-red-600' : 'text-slate-500'}">₹\${r.bal.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2 text-slate-500">\${r.note}</td>
+        </tr>\`).join("") + \`<tr class="bg-emerald-50/70 font-black text-slate-900">
+          <td class="px-3 py-2.5">Total for \${data.cycle}</td>
+          <td class="px-3 py-2.5 text-right">₹\${totalDue.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2.5 text-right text-emerald-800">₹\${totalPaid.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2.5 text-right text-red-700">₹\${netBal.toLocaleString("en-IN")}</td>
+          <td class="px-3 py-2.5 text-[11px] font-medium">\${d.paid_date ? 'Paid on ' + d.paid_date : 'Due on ' + (p.meetingDateForCycle || data.cycle + '-15')}</td>
+        </tr>\`;
+
+        // Pending-Months Fine Calculation Table
+        const pInfo = d.pending_fine_info;
+        const pWrap = document.getElementById("memPendingFineCalcWrap");
+        if (pInfo && pInfo.breakdown && pInfo.breakdown.length > 0) {
+          pWrap.classList.remove("hidden");
+          document.getElementById("memPendingFineCalcBody").innerHTML = pInfo.breakdown.map(b => \`<tr>
+            <td class="px-3 py-2 font-bold text-slate-900">\${b.cycle_month}\${b.is_current_cycle ? ' (Current)' : \` (\${b.months_overdue} mo)\`}</td>
+            <td class="px-3 py-2 text-slate-600">\${b.meeting_date || '-'}</td>
+            <td class="px-3 py-2 text-right">₹\${b.saving_pending.toLocaleString("en-IN")}</td>
+            <td class="px-3 py-2 text-right text-amber-800 font-semibold">₹\${b.savings_fine.toLocaleString("en-IN")} (\${b.savings_pct}%)</td>
+            <td class="px-3 py-2 text-right">₹\${(b.principal_pending + b.interest_pending).toLocaleString("en-IN")}</td>
+            <td class="px-3 py-2 text-right text-amber-800 font-semibold">₹\${b.loan_fine.toLocaleString("en-IN")} (\${b.loan_pct}%)</td>
+            <td class="px-3 py-2 text-right font-black text-red-700">₹\${b.fine.toLocaleString("en-IN")}</td>
+          </tr>\`).join("");
+        } else {
+          pWrap.classList.add("hidden");
+        }
       }
+
+      // All Months Ledger History Table
+      const hist = p.ledgerHistory || [];
+      document.getElementById("memAllMonthsBody").innerHTML = hist.length === 0
+        ? \`<tr><td colspan="9" class="px-4 py-3 text-center text-slate-400">No monthly ledger history yet.</td></tr>\`
+        : hist.map(r => {
+          const rDue = (r.saving_due || 0) + (r.loan_principal_due || 0) + (r.loan_interest_due || 0) + (r.late_penalty_due || 0) + (r.absence_fine_due || 0);
+          const rPaid = (r.saving_paid || 0) + (r.loan_principal_paid || 0) + (r.loan_interest_paid || 0) + (r.late_penalty_paid || 0) + (r.absence_fine_paid || 0);
+          const rBal = Math.max(0, rDue - rPaid);
+          const badge = r.status === "PAID" ? "bg-emerald-100 text-emerald-800" : (r.status === "PARTIAL" ? "bg-amber-100 text-amber-800" : "bg-red-100 text-red-800");
+          return \`<tr class="\${r.status !== 'PAID' ? 'bg-amber-50/30' : ''}">
+            <td class="px-3 py-2 font-bold text-slate-900">\${r.cycle_month}</td>
+            <td class="px-2 py-2 text-center">\${r.attended ? '✅ Present' : '❌ Absent'}</td>
+            <td class="px-2 py-2 text-right">₹\${r.saving_paid || 0}/\${r.saving_due || 0}</td>
+            <td class="px-2 py-2 text-right">₹\${r.loan_principal_paid || 0}/\${r.loan_principal_due || 0}</td>
+            <td class="px-2 py-2 text-right">₹\${r.loan_interest_paid || 0}/\${r.loan_interest_due || 0}</td>
+            <td class="px-2 py-2 text-right text-amber-800 font-semibold">₹\${r.late_penalty_paid || 0}/\${r.late_penalty_due || 0}</td>
+            <td class="px-2 py-2 text-right text-red-700">₹\${r.absence_fine_paid || 0}/\${r.absence_fine_due || 0}</td>
+            <td class="px-3 py-2 text-right font-black \${rBal > 0 ? 'text-red-600' : 'text-emerald-700'}">₹\${rBal.toLocaleString("en-IN")}</td>
+            <td class="px-3 py-2 text-center"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold \${badge}">\${r.status}</span></td>
+          </tr>\`;
+        }).join("");
 
       document.getElementById("memLoanCountBadge").innerText = \`\${p.loans.length} Loan(s)\`;
       document.getElementById("memLoansBody").innerHTML = p.loans.length === 0
@@ -4137,6 +4343,20 @@ const HTML_UI = `<!DOCTYPE html>
       document.getElementById("memClubCash").innerText = "₹" + c.cashInHand.toLocaleString("en-IN");
       document.getElementById("memClubLoans").innerText = "₹" + c.activeLoansPrincipal.toLocaleString("en-IN");
       document.getElementById("memClubMembers").innerText = \`\${c.activeMembersCount} Members\`;
+    }
+
+    function toggleMemberDuesDetails() {
+      const panel = document.getElementById("memDetailedBreakupPanel");
+      const btn = document.getElementById("btnToggleMemDetails");
+      if (!panel) return;
+      const isHidden = panel.classList.contains("hidden");
+      if (isHidden) {
+        panel.classList.remove("hidden");
+        if (btn) btn.innerText = "▲ Hide Detailed Breakup";
+      } else {
+        panel.classList.add("hidden");
+        if (btn) btn.innerText = "📊 View Detailed Breakup";
+      }
     }
 
     // ------------------------------------------------------------------------
