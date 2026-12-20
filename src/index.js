@@ -2865,20 +2865,52 @@ const HTML_UI = `<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- Navigation Tabs (Only visible to Admin) -->
+    <!-- Navigation Tabs (Grouped, Zero Horizontal Scrollbar) -->
     <nav id="adminNav" class="bg-emerald-900/80 border-t border-emerald-700">
-      <div class="max-w-7xl mx-auto px-4 flex overflow-x-auto text-sm font-medium">
-        <button onclick="switchTab('ledger')" id="tab-ledger" class="tab-btn px-4 py-2.5 border-b-2 border-white text-white whitespace-nowrap">Monthly Collection</button>
-        <button onclick="switchTab('loans')" id="tab-loans" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Loans, Prepay & Foreclose</button>
-        <button onclick="switchTab('equity')" id="tab-equity" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Corpus & Member Equity</button>
-        <button onclick="switchTab('members')" id="tab-members" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">
-          Members & Approvals <span id="pendingBadgeCount" class="hidden ml-1 bg-amber-400 text-slate-950 text-[10px] font-black px-1.5 py-0.2 rounded-full">0</span>
+      <div id="adminNavInner" class="max-w-7xl mx-auto px-4 flex flex-wrap items-center gap-1 text-xs sm:text-sm font-medium">
+        <button onclick="switchTab('ledger')" id="tab-ledger" class="tab-btn px-3.5 py-2.5 border-b-2 border-white text-white whitespace-nowrap">Monthly Collection</button>
+        <button onclick="switchTab('loans')" id="tab-loans" class="tab-btn px-3.5 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Loans &amp; Prepay</button>
+        <button onclick="switchTab('members')" id="tab-members" class="tab-btn px-3.5 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">
+          Members <span id="pendingBadgeCount" class="hidden ml-1 bg-amber-400 text-slate-950 text-[10px] font-black px-1.5 py-0.2 rounded-full">0</span>
         </button>
-        <button onclick="switchTab('settlement')" id="tab-settlement" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Group Closure Sheet</button>
-        <button onclick="switchTab('import')" id="tab-import" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Import &amp; Tally</button>
-        <button onclick="switchTab('simulate')" id="tab-simulate" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">🧪 Simulate</button>
-        <button onclick="switchTab('settings')" id="tab-settings" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Rules & Config</button>
-        <button onclick="switchTab('audit')" id="tab-audit" class="tab-btn px-4 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap">Audit Trail</button>
+
+        <!-- Grouped Dropdown: Accounts & Tally -->
+        <div class="relative">
+          <button type="button" onclick="toggleNavDropdown('navDropAccounts')" id="tab-group-accounts" class="tab-btn px-3.5 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap flex items-center gap-1">
+            <span>Accounts &amp; Tally</span>
+            <span class="text-[10px] opacity-80">&#9662;</span>
+          </button>
+          <div id="navDropAccounts" class="nav-dropdown hidden absolute left-0 top-full mt-0.5 w-56 bg-white text-slate-800 rounded-xl shadow-2xl border border-slate-200 py-1.5 z-50 text-xs font-semibold">
+            <button onclick="switchTab('equity')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800 flex items-center justify-between">
+              <span>Corpus &amp; Member Equity</span>
+            </button>
+            <button onclick="switchTab('settlement')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800 flex items-center justify-between">
+              <span>Group Closure Sheet</span>
+            </button>
+            <button onclick="switchTab('import')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800 flex items-center justify-between">
+              <span>Import &amp; Cash Tally (Excel)</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Grouped Dropdown: Admin & Config -->
+        <div class="relative">
+          <button type="button" onclick="toggleNavDropdown('navDropAdmin')" id="tab-group-admin" class="tab-btn px-3.5 py-2.5 border-b-2 border-transparent text-emerald-200 hover:text-white whitespace-nowrap flex items-center gap-1">
+            <span>Admin &amp; Config</span>
+            <span class="text-[10px] opacity-80">&#9662;</span>
+          </button>
+          <div id="navDropAdmin" class="nav-dropdown hidden absolute left-0 top-full mt-0.5 w-52 bg-white text-slate-800 rounded-xl shadow-2xl border border-slate-200 py-1.5 z-50 text-xs font-semibold">
+            <button onclick="switchTab('settings')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800">
+              Rules &amp; Config
+            </button>
+            <button onclick="switchTab('simulate')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800">
+              🧪 Simulate &amp; Test
+            </button>
+            <button onclick="switchTab('audit')" class="w-full text-left px-4 py-2 hover:bg-emerald-50 hover:text-emerald-800">
+              Audit Trail
+            </button>
+          </div>
+        </div>
       </div>
     </nav>
   </header>
@@ -5801,16 +5833,45 @@ const HTML_UI = `<!DOCTYPE html>
       loadApp();
     }
 
+    function toggleNavDropdown(id) {
+      document.querySelectorAll(".nav-dropdown").forEach(el => {
+        if (el.id !== id) el.classList.add("hidden");
+      });
+      const target = document.getElementById(id);
+      if (target) target.classList.toggle("hidden");
+    }
+
+    document.addEventListener("click", (e) => {
+      const nav = document.getElementById("adminNavInner");
+      if (nav && !nav.contains(e.target)) {
+        document.querySelectorAll(".nav-dropdown").forEach(el => el.classList.add("hidden"));
+      }
+    });
+
     function switchTab(tab) {
+      document.querySelectorAll(".nav-dropdown").forEach(el => el.classList.add("hidden"));
       document.querySelectorAll(".tab-view").forEach(el => el.classList.add("hidden"));
       document.querySelectorAll(".tab-btn").forEach(el => {
         el.classList.remove("border-white", "text-white");
         el.classList.add("border-transparent", "text-emerald-200");
       });
-      document.getElementById("view-" + tab).classList.remove("hidden");
-      const btn = document.getElementById("tab-" + tab);
-      btn.classList.add("border-white", "text-white");
-      btn.classList.remove("border-transparent", "text-emerald-200");
+      const viewEl = document.getElementById("view-" + tab);
+      if (viewEl) viewEl.classList.remove("hidden");
+
+      const groupMap = {
+        equity: "tab-group-accounts",
+        settlement: "tab-group-accounts",
+        import: "tab-group-accounts",
+        settings: "tab-group-admin",
+        simulate: "tab-group-admin",
+        audit: "tab-group-admin",
+      };
+      const btnId = groupMap[tab] || ("tab-" + tab);
+      const btn = document.getElementById(btnId);
+      if (btn) {
+        btn.classList.add("border-white", "text-white");
+        btn.classList.remove("border-transparent", "text-emerald-200");
+      }
       if (tab === "settlement") loadSettlement();
       if (tab === "audit") loadAuditLogs();
     }
